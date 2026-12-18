@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.Daycare" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FAFAF7</item>
+        <item name="android:statusBarColor">#FAFAF7</item>
+        <item name="android:navigationBarColor">#FAFAF7</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

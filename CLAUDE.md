@@ -1,0 +1,39 @@
+# Daycare | Sonnet instructions
+
+Build and maintain the offline Android app specified in `plan/README.md`. Work from the VS Code project root. Sonnet implements and tests. Codex CLI reviews only. Small personal app for two phones: keep it small.
+
+## Architecture
+
+- Vanilla HTML, CSS and JavaScript in a minimal Kotlin WebView host. No frameworks, bundlers or npm packages. Gradle wrapper builds the APK.
+- Source files: `index.html`, `style.css`, `app.js` (UI, storage), `calculator.js` (pure logic: calculation, ledger and snapshot validation), `MainActivity.kt`. Add another file only with a practical reason.
+- One versioned JSON ledger in localStorage under a stable key and a stable HTTPS asset origin. Validate before writing, write once inside try/catch, update the UI only after success. Never overwrite unreadable data automatically.
+- Keep `calculator.js` independent of the DOM, Android and storage. One calculation serves both tabs. Use cents and civil dates. Never store computed balances or paid flags.
+- WebView security: serve bundled assets only through WebViewAssetLoader, no file/content access, block external navigation, no general JavaScript bridge, no INTERNET permission, no cloud backup.
+- Keep signing keys, credentials, family data and real backups outside the repo and prompts.
+
+## Context7 | development only
+
+`.mcp.json` configures Context7. Use it only for unfamiliar APIs or version doubts, with public API names only (never source, notes or financial data). If it is unavailable, use official docs and carry on. The APK stays fully offline.
+
+## JET | just enough thinking
+
+- Read the relevant plan section and affected code once. Choose the simplest correct solution. For risky changes, name the invariant and write a failing test first.
+- Prefer 20 readable lines to 40 equivalent ones. Keep validation, accessibility and meaningful tests. Avoid speculative abstractions, extra libraries, unrelated cleanup and rewriting working code without measurable benefit. Do not minify.
+- Run targeted tests while iterating and the full suite once before finishing. Show only actionable failures. Do not reread unchanged files or repeat successful logs.
+- Preserve unrelated edits.
+
+## Codex review | five completed rounds is a ceiling, not a target
+
+Codex on Windows cannot run file-reading commands, so review through stdin. Never use `--ignore-rules`, widen the sandbox or disable execution policies.
+
+1. Finish a coherent change and run its tests. Keep one round counter for the whole task. Never reset it within the task or lose it across context resets (if lost, stop automated review).
+2. Build one prompt: the relevant requirements, then each relevant file's name and complete content. Exclude build outputs, dependencies, credentials, signing keys and family data. Tell Codex to review only the supplied code, run no commands, access no other files, modify nothing, report concrete defects only (correctness, data integrity, security, calculation errors, functional requirements), ignore style and speculation, and answer in at most 150 words with an explicit PASS or prioritized findings.
+3. Send it from PowerShell, for example `$reviewPrompt | codex exec --sandbox read-only -`. PowerShell must not treat Codex's stderr as a terminating error. Capture the final answer locally. Never use a second reviewer or let Codex invoke Sonnet.
+4. A completed substantive review counts as one round. Diagnostics, authentication, sandbox, PowerShell and empty-response failures do not. Allow two technical retries per round, then stop and report broken infrastructure.
+5. Verify each finding independently. Fix confirmed defects and run regression tests. Dispute wrong findings with evidence. Stop immediately on an explicit PASS and never claim approval without one. Repeat only after substantive fixes, sending the changed code, previous findings and each disposition.
+6. After five rounds stop iterating, test any last fixes locally and report open defects and unreviewed fixes.
+
+## Release and report
+
+- Full checks: `node --test tests/*.test.mjs`, then `.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease`. Release signing is configured outside the repo (see `README.md`). Application ID and signing key must stay stable.
+- Final report in at most four short lines: changes, checks actually run, completed reviews out of five, blockers or APK location. Never claim device checks without evidence.

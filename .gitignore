@@ -1,0 +1,12 @@
+.gradle/
+build/
+local.properties
+.idea/
+.kotlin/
+*.jks
+*.keystore
+keystore.properties
+*.apk
+*.aab
+*.daycare.json
+.claude/settings.local.json
