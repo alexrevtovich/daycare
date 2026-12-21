@@ -265,11 +265,11 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     await load(); // the role survives a restart
     await click('[data-tab=balance]');
     await click('[data-act=settings]');
-    assert.match(await text(), /This phone: read-only/);
+    assert.equal(await ev("document.querySelector('[data-act=toggleWriter]').getAttribute('aria-checked')"), 'false');
     await click('[data-act=toggleWriter]');
-    assert.match(await dlgText(), /Enable editing\?/);
+    assert.match(await dlgText(), /Enable editing on this phone\?\s*Make sure the other phone is in read-only mode to avoid conflicting changes\./);
     await click('[data-act=enableWriter]');
-    assert.match(await text(), /This phone: can edit/);
+    assert.equal(await ev("document.querySelector('[data-act=toggleWriter]').getAttribute('aria-checked')"), 'true');
     assert.equal(JSON.parse(await stored()).readOnly, false);
   });
 
@@ -467,6 +467,51 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     assert.deepEqual(r.sync, { ledgerId: id, revision: 3 });
   });
 
+  await t.test('editing switch: always usable, confirms only when turning on, persists, nothing else changes', async () => {
+    await setup('', '#android');
+    await click('[data-tab=balance]');
+    await addPayment('100');
+    const data = async () => { const r = JSON.parse(await stored()); return JSON.stringify({ p: r.payments, o: r.overrides, s: r.settings, y: r.sync }); };
+    const before = await data();
+    assert.equal(await ev("!!document.querySelector('.ro-tag')"), false, 'no marker while editing');
+    await click('[data-act=settings]');
+    const sw = () => ev("(() => { const b = document.querySelector('[data-act=toggleWriter]'); const h = document.querySelector('#pane-settings h1').getBoundingClientRect(), r = b.getBoundingClientRect(), t = [...document.querySelectorAll('#pane-settings h2')][0].getBoundingClientRect(); return JSON.stringify({ on: b.getAttribute('aria-checked'), role: b.getAttribute('role'), label: b.textContent.trim(), disabled: b.disabled, h: r.height, below: r.top >= h.bottom, above: r.bottom <= t.top }); })()").then(JSON.parse);
+    let w = await sw();
+    assert.deepEqual([w.on, w.role, w.label, w.disabled, w.below, w.above], ['true', 'switch', 'Allow editing on this phone', false, true, true], 'directly under the heading, above Tracking');
+    assert.ok(w.h >= 44, 'touch target');
+    await shot('11-switch-on');
+    await click('[data-act=toggleWriter]'); // off: immediate, no dialog
+    assert.equal(await dlgText(), ''); assert.equal((await sw()).on, 'false');
+    assert.equal(JSON.parse(await stored()).readOnly, true);
+    assert.equal(await ev("!!document.querySelector('[data-act=editSetup]')"), false);
+    assert.equal(await ev("[...document.querySelectorAll('#pane-settings button:not(.syncbtn)')].filter((b) => b.disabled).length"), 0, 'read-only does not disable Settings controls');
+    assert.equal(await ev("!!document.querySelector('[data-act=renameDev]') && !document.querySelector('[data-act=renameDev]').disabled"), true);
+    assert.equal(await ev("document.querySelector('.ro-tag').textContent.trim()"), 'Read-only');
+    assert.doesNotMatch(await text(), /Read-only copy|Snapshot from|Two phones|This phone: |Disable editing|Enable editing on this phone\./);
+    await shot('12-switch-off');
+    await click('[data-act=toggleWriter]'); // on: asks first; Cancel leaves it off
+    assert.match(await dlgText(), /Make sure the other phone is in read-only mode/);
+    assert.equal(await ev("[...document.querySelectorAll('dialog button')].map((b) => b.textContent).join('|')"), 'Cancel|Enable');
+    await click('dialog [data-act=closeDlg]');
+    assert.equal((await sw()).on, 'false'); assert.equal(JSON.parse(await stored()).readOnly, true);
+    await load(); // restart keeps read-only
+    await click('[data-tab=balance]'); await click('[data-act=settings]');
+    assert.equal((await sw()).on, 'false');
+    await click('[data-act=closeSettings]');
+    assert.equal(await ev("!!document.querySelector('.ro-tag')"), true, 'the marker shows on the main screens too');
+    assert.equal(await ev("document.querySelector('.pager').getBoundingClientRect().top >= document.querySelector('.ro-tag').getBoundingClientRect().bottom"), true, 'the marker does not overlap the scrolling screens');
+    await click('[data-act=settings]');
+    await click('[data-act=toggleWriter]'); await click('[data-act=enableWriter]'); // can always be re-enabled locally
+    assert.equal((await sw()).on, 'true'); assert.equal(JSON.parse(await stored()).readOnly, false);
+    await load();
+    await click('[data-tab=balance]'); await click('[data-act=settings]');
+    assert.equal((await sw()).on, 'true', 'editing survives a restart');
+    assert.equal(await data(), before, 'financial data and revision untouched by role changes');
+    // the last control can be scrolled fully into view above the bottom of the screen, nothing overlaps
+    const end = await ev("(() => { const p = document.querySelector('#pane-settings'); p.scrollTop = p.scrollHeight; const last = p.lastElementChild.getBoundingClientRect(), box = p.getBoundingClientRect(); return JSON.stringify({ fits: last.bottom <= box.bottom, inside: box.bottom <= innerHeight }); })()").then(JSON.parse);
+    assert.deepEqual(end, { fits: true, inside: true });
+  });
+
   await t.test('existing records migrate: the editing phone gets a ledger ID, a read-only phone stays unlinked', async () => {
     const legacy = (readOnly) => JSON.stringify({ version: 1, readOnly, updatedAt: '2026-12-20T10:00:00.000Z',
       settings: { start: '2026-12-01', openingCents: 500, zone: 'America/New_York' },
@@ -515,10 +560,22 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     await emit({ ...base, wifi: false });
     assert.match(await text(), /Wi-Fi not connected/); assert.equal(await syncDisabled(), true);
     assert.deepEqual((await cols()).on, [false, false], 'without Wi-Fi both phones are outlines');
-    await emit({ ...base, peers: [{ key: 'k1', name: 'Elissa', model: 'Galaxy S23', trusted: false }] });
+    // nothing is offered for pairing until the person opens the 60-second window
+    assert.equal(await ev("!!document.querySelector('[data-act=pairOpen]')"), false, 'no Pair device without Wi-Fi');
+    await emit(base);
+    assert.equal(await ev("!!document.querySelector('[data-act=pairOpen]')"), true, 'explicit Pair device button');
+    assert.equal(await ev("!!document.querySelector('[data-act=pairPeer]')"), false);
+    await emit({ ...base, peers: [{ key: 'k1', name: 'Elissa', model: 'Galaxy S23', trusted: false, pairable: true }] }); // Kotlin withholds such peers while closed; the page must not show one either
+    assert.equal(await ev("!!document.querySelector('[data-act=pairPeer]')"), false, 'no Pair button while pairing is closed');
+    assert.equal((await cols()).on[1], false); assert.match(await text(), /Not paired/);
+    await click('[data-act=pairOpen]');
+    assert.ok((await sent()).some((m) => m.action === 'pairwin'), 'Pair device opens the window in the host');
+    await emit({ ...base, pairing: true, peers: [] });
+    assert.match(await text(), /Open for 60 seconds/); assert.equal(await ev("!!document.querySelector('[data-act=pairOpen]')"), false);
+    await emit({ ...base, pairing: true, peers: [{ key: 'k1', name: 'Elissa', model: 'Galaxy S23', trusted: false, pairable: true }] });
     c = await cols();
     assert.deepEqual(c.on, [true, true]); assert.deepEqual(c.model, ['Galaxy S26', 'Galaxy S23']); assert.deepEqual(c.pname, ['Alexey', 'Elissa']);
-    assert.match(await text(), /Not paired/); assert.equal(await syncDisabled(), true);
+    assert.equal(await syncDisabled(), true);
     assert.equal(await ev("document.querySelector('[data-act=pairPeer]').textContent"), 'Pair Elissa');
     assert.doesNotMatch(await text(), /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/, 'no IP addresses on screen');
     await shot('07-sync-unpaired');

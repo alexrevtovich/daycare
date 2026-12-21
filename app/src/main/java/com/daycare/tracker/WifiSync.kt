@@ -11,6 +11,7 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -124,7 +125,7 @@ private class ConnectFail(val code: String) : Exception(code)
  * Everything runs only while the app is in the foreground.
  */
 class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit) {
-    private class Peer(val key: String, val name: String, val model: String, val fp16: String, val addr: InetAddress, val port: Int)
+    private class Peer(val key: String, val name: String, val model: String, val pairable: Boolean, val fp16: String, val addr: InetAddress, val port: Int)
 
     private val prefs = app.getSharedPreferences("wifi_sync", Context.MODE_PRIVATE) // device-local; excluded from backup
     private val main = Handler(Looper.getMainLooper())
@@ -145,6 +146,8 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
     @Volatile private var discEpoch = 0 // changes when discovery stops; resolves begun earlier are ignored
     @Volatile private var generation = 0 // changes on every start and stop, so work begun before a pause can never join a later run
     @Volatile private var uiOn = false
+    @Volatile private var pairUntil = 0L // elapsedRealtime until which this phone is open to new pairing (0 = closed)
+    @Volatile private var pairWindow = 0 // identifies one window, so an old expiry timer cannot close a newer one
     @Volatile private var wifi = false
     @Volatile private var pairingSid: String? = null
     private var keys: Array<KeyManager>? = null
@@ -153,6 +156,28 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     private var regListener: NsdManager.RegistrationListener? = null
     private var discListener: NsdManager.DiscoveryListener? = null
+
+    /** New pairing is possible only for 60 s after the person pressed "Pair device", on an unpaired phone with Settings open. */
+    private fun pairOpen() = running && uiOn && trustedFp == null && SystemClock.elapsedRealtime() < pairUntil
+
+    private fun openPairWindow() {
+        if (!running || !uiOn || trustedFp != null) return
+        pairUntil = SystemClock.elapsedRealtime() + PAIR_WINDOW_MS
+        val id = ++pairWindow
+        main.postDelayed({ lifecycle.execute { if (pairWindow == id) closePairWindow() } }, PAIR_WINDOW_MS)
+        peers.clear() // what was cached about other phones may be out of date; discovery starts again below
+        if (wifi) restartNsd() // advertise as pairable, and look again for phones doing the same
+        publish()
+    }
+
+    private fun closePairWindow() { // a pairing already in progress finishes; no new one can start and the advertisement changes back
+        if (pairUntil == 0L) return
+        pairUntil = 0L
+        pairWindow++
+        peers.clear()
+        if (running && wifi) restartNsd()
+        publish()
+    }
 
     private val trustedFp get() = prefs.getString("peerFp", null)
         // The phone's own name for itself (Samsung: "Galaxy S23"), else the Android model identifier.
@@ -170,7 +195,7 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
         val gen = ++generation
         try {
             if (keys == null) loadIdentity()
-            val ctx = Tls.context(keys!!, ServerTrust { fp -> trustedFp.let { t -> fp == t || (t == null && uiOn && pairingSid == null) } })
+            val ctx = Tls.context(keys!!, ServerTrust { fp -> trustedFp.let { t -> fp == t || (t == null && pairOpen() && pairingSid == null) } })
             val ss = ctx.serverSocketFactory.createServerSocket(0) as SSLServerSocket
             ss.needClientAuth = true
             ss.enabledProtocols = Tls.protocols(ss.supportedProtocols)
@@ -187,6 +212,7 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
         if (!running) return
         running = false
         generation++
+        pairUntil = 0L; pairWindow++
         wifi = false
         unwatchWifi()
         stopNsd()
@@ -256,6 +282,7 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
             setAttribute("fp", myFp.take(16))
             setAttribute("n", alias)
             setAttribute("m", model)
+            setAttribute("p", if (pairOpen()) "1" else "0") // open to pairing right now
         }
         val reg = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(i: NsdServiceInfo) {}
@@ -331,11 +358,12 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
         val a = i.attributes
         val fp16 = a["fp"]?.toString(Charsets.UTF_8) ?: return
         val name = a["n"]?.toString(Charsets.UTF_8)?.let(::clean)?.takeIf { it.isNotEmpty() } ?: return
+        val pairable = a["p"]?.toString(Charsets.UTF_8) == "1"
         val mdl = a["m"]?.toString(Charsets.UTF_8)?.let(::clean) ?: "" // older builds do not advertise one
         val host = i.host ?: return
         if (a["v"]?.toString(Charsets.UTF_8) != PROTOCOL || fp16 == myFp.take(16) || !Regex("[0-9a-f]{16}").matches(fp16)) return
         if (!Tls.isLocal(host) || i.port !in 1024..65535) return
-        peers[i.serviceName] = Peer(i.serviceName, name, mdl, fp16, host, i.port)
+        peers[i.serviceName] = Peer(i.serviceName, name, mdl, pairable, fp16, host, i.port)
         publish()
     }
 
@@ -413,9 +441,9 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
             val fp = Tls.fingerprint(s.session.peerCertificates[0])
             val trusted = fp == trustedFp
             if (!alive(gen)) { s.close(); return } // the app went to the background during the handshake
-            if (!trusted) { // first-time pairing: only while Settings is open, nothing is paired yet and no other pairing runs
-                if (!(uiOn && trustedFp == null)) { s.close(); return }
-                synchronized(this) { if (pairingSid != null) { s.close(); return }; pairingSid = sid }
+            if (!trusted) { // first-time pairing: only inside the 60 s window, nothing is paired yet and no other pairing runs
+                if (!pairOpen()) { s.close(); return }
+                synchronized(this) { if (pairingSid != null || !pairOpen()) { s.close(); return }; pairingSid = sid }
             }
             val created = Session(sid, s, fp, trusted, !trusted, ui)
             ses = created
@@ -441,8 +469,8 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
                 val pin: String?
                 val addr: InetSocketAddress
                 if (target == "pair") {
-                    if (!(uiOn && trustedFp == null)) throw ConnectFail("unavailable")
-                    val p = peers[key] ?: throw ConnectFail("unavailable")
+                    if (!pairOpen()) throw ConnectFail("unavailable")
+                    val p = peers[key]?.takeIf { it.pairable } ?: throw ConnectFail("unavailable")
                     pin = null; addr = InetSocketAddress(p.addr, p.port)
                 } else {
                     pin = trustedFp ?: throw ConnectFail("untrusted")
@@ -459,7 +487,7 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
                 s.startHandshake()
                 val fp = Tls.fingerprint(s.session.peerCertificates[0])
                 if (pin != null && fp != pin) throw ConnectFail("untrusted")
-                if (pin == null) synchronized(this) { if (pairingSid != null) throw ConnectFail("unavailable"); pairingSid = sid }
+                if (pin == null) synchronized(this) { if (pairingSid != null || !pairOpen()) throw ConnectFail("unavailable"); pairingSid = sid } // our own window may have ended during the handshake
                 if (cancelled.remove(sid) || !alive(gen)) { if (pairingSid == sid) pairingSid = null; s.close(); if (!alive(gen)) emit(event("openFail", sid).put("error", "unavailable")); return@thread }
                 val ses = Session(sid, s, fp, pin != null, pin == null, ui)
                 sessions[sid] = ses
@@ -499,6 +527,7 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
             "close" -> sessions[sid]?.closeAfterWrites() ?: cancelled.add(sid) // not connected yet: connect() sees the mark
             "trust" -> { val n = m.optString("name"); val ses = sessions[sid]; lifecycle.execute { trust(ses, n) } } // the session is looked up now: the page closes it right after
             "forget" -> lifecycle.execute { forget() }
+            "pairwin" -> lifecycle.execute { openPairWindow() }
             "rename" -> rename(m.optString("name"))
             "peer" -> lifecycle.execute { remember(m.optString("name"), m.optString("model")) }
             "synced" -> { prefs.edit().putLong("last", System.currentTimeMillis()).apply(); publish() }
@@ -506,10 +535,12 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
     }
 
     private fun setUi(on: Boolean) {
-        if (!on) uiEpoch++
+        val wasOpen = pairUntil != 0L
+        if (!on) { uiEpoch++; pairUntil = 0L; pairWindow++ }
         uiOn = on
         if (running) {
             if (on) startDiscovery() else {
+                if (wasOpen && wifi) restartNsd() // stop advertising as pairable
                 stopDiscovery(); peers.clear()
                 sessions.values.filter { it.pairing }.forEach { it.close(true) } // pairing needs Settings on screen
             }
@@ -520,7 +551,9 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
     private fun trust(s: Session?, name: String) {
         if (s == null || !s.pairing || !uiOn || s.ui != uiEpoch || trustedFp != null) return // only a pairing begun during this visit to Settings (closing Settings changes the epoch)
         val n = clean(name).ifEmpty { "Paired phone" }
+        pairUntil = 0L; pairWindow++
         prefs.edit().putString("peerFp", s.peerFp).putString("peerName", n).remove("peerModel").remove("last").apply()
+        if (running && wifi) restartNsd() // no longer advertised as pairable
         publish()
     }
 
@@ -553,10 +586,13 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
     private fun publish() {
         val t = trustedFp
         val list = JSONArray()
+        val open = pairOpen()
         peers.values.sortedBy { it.name }.forEach {
-            list.put(JSONObject().put("key", it.key).put("name", it.name).put("model", it.model).put("trusted", t != null && it.fp16 == t.take(16)))
+            val isTrusted = t != null && it.fp16 == t.take(16)
+            if (!isTrusted && !(open && it.pairable)) return@forEach // other phones are never shown unless both sides opened pairing
+            list.put(JSONObject().put("key", it.key).put("name", it.name).put("model", it.model).put("trusted", isTrusted))
         }
-        emit(JSONObject().put("type", "net").put("name", alias).put("model", model).put("wifi", running && wifi).put("peers", list)
+        emit(JSONObject().put("type", "net").put("name", alias).put("model", model).put("pairing", open).put("wifi", running && wifi).put("peers", list)
             .put("trusted", if (t == null) JSONObject.NULL else JSONObject().put("name", prefs.getString("peerName", "Paired phone")).put("model", prefs.getString("peerModel", "")))
             .put("last", if (prefs.contains("last")) prefs.getLong("last", 0) else JSONObject.NULL))
     }
@@ -570,6 +606,7 @@ class WifiSync(private val app: Context, private val emit: (JSONObject) -> Unit)
         const val CONNECT_MS = 5_000
         const val IDLE_MS = 90_000
         const val PAIR_IDLE_MS = 150_000
+        const val PAIR_WINDOW_MS = 60_000L
         val PAIR_FRAMES = setOf("pair", "pairok", "pairno")
         val SID = Regex("c[0-9]{1,9}")
     }

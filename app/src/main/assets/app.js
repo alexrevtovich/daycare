@@ -85,8 +85,8 @@ function summary(r) { // the same block heads both tabs
     ${S.today < s.start ? `<p><small>Tracking starts ${esc(fmtShort(s.start))}.</small></p>` : ''}
   </section>`;
 }
-const banner = () => (canEdit() ? '' :
-  `<p class="banner" role="status"><b>Read-only copy.</b> ${S.data.updatedAt ? 'Snapshot from ' + esc(fmtStamp(S.data.updatedAt)) + '. ' : ''}Enable editing in Settings only if this phone is the writer.</p>`);
+const LOCK_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>';
+const roTag = () => (canEdit() ? '' : '<p class="ro-tag" role="status">' + LOCK_ICON + 'Read-only</p>'); // small marker; the Settings switch changes it
 
 const futureWarning = () => (S.data.payments.some((p) => p.date > S.today) // saved data is never changed; the form still blocks new future dates
   ? '<p class="banner" role="status"><b>Check payment dates.</b> A saved payment is dated in the future and already counts toward coverage. Edit it in Balance if that is wrong.</p>' : '');
@@ -199,6 +199,7 @@ function balView() {
 function settingsView() {
   const s = S.data.settings, rw = canEdit();
   return `<div class="bar"><button data-act="closeSettings">‹ Back</button><h1>Settings</h1></div>
+    <button class="switch-row" role="switch" aria-checked="${rw}" data-act="toggleWriter"><span>Allow editing on this phone</span><i class="track" aria-hidden="true"></i></button>
     <h2>Tracking</h2>
     <dl class="kv">
       <dt>Tracking start date</dt><dd>${esc(fmtShort(s.start))}</dd>
@@ -209,12 +210,6 @@ function settingsView() {
     </dl>
     ${rw ? '<button data-act="editSetup">Correct setup</button>' : ''}
     ${syncView()}
-    <h2>Two phones</h2>
-    <p>Only one phone should edit. Synchronize over Wi-Fi to copy its data to the read-only phone. Uninstalling the app or clearing its data erases that phone's copy.</p>
-    <p><b>This phone: ${rw ? 'can edit' : 'read-only'}.</b></p>
-    <div class="btns start">
-      <button data-act="toggleWriter">${rw ? 'Disable editing on this phone' : 'Enable editing on this phone'}</button>
-    </div>
     <p><small>Daycare 1.1 · data stays on your two phones.</small></p>`;
 }
 
@@ -393,10 +388,10 @@ function setRole(readOnly) {
   try { persist({ ...S.data, readOnly }); closeDlg(); render(); }
   catch (e) { toast(e.message); }
 }
-function toggleWriter() {
+function toggleWriter() { // turning editing off is immediate; turning it on asks first
   if (canEdit()) { setRole(true); return; }
-  openDlg(`<h2>Enable editing?</h2><p>Only one phone should edit. Disable editing on the other phone first, and make sure this phone has the latest copy. Edits made here can be erased when another snapshot is restored.</p>
-    <div class="btns"><button data-act="closeDlg">Cancel</button><button class="primary" data-act="enableWriter">Enable editing</button></div>`);
+  openDlg(`<h2>Enable editing on this phone?</h2><p>Make sure the other phone is in read-only mode to avoid conflicting changes.</p>
+    <div class="btns"><button data-act="closeDlg">Cancel</button><button class="primary" data-act="enableWriter">Enable</button></div>`);
 }
 
 // ---------- Wi-Fi synchronization: sync.js holds the protocol, WifiSync.kt the discovery, TLS and trust ----------
@@ -611,10 +606,12 @@ function syncState() { // what Settings shows; one place so every state is expli
       else can = true;
     }
   } else if (n && n.wifi) {
-    const near = n.peers.filter((x) => !x.trusted);
-    if (near.length) { you = { online: true, known: true, model: near[0].model || '', name: near[0].name }; pair = near; note = 'Not paired'; }
+    const near = n.peers.filter((x) => !x.trusted); // Kotlin lists other phones only while both people have opened pairing
+    if (!n.pairing) note = 'Not paired';
+    else if (!near.length) note = 'Open for 60 seconds. Press Pair device on the other phone too.';
+    else { you = { online: true, known: true, model: near[0].model || '', name: near[0].name }; pair = near; }
   }
-  return { me, you, note, can: can && !S.sync.busy && !S.sync.serving, pair };
+  return { me, you, note, can: can && !S.sync.busy && !S.sync.serving, pair, canOpen: !!(n && n.wifi && !n.trusted && !n.pairing) };
 }
 const PHONE_ICON = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12a8 8 0 0 1 13.7-5.7L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 0 1-13.7 5.7L4 15.5M4 20v-4.5h4.5"/></svg>';
 function phoneArt(p, who) { // a CSS smartphone: filled teal screen and a green dot when online, outline only when offline
@@ -636,6 +633,7 @@ function syncView() {
     '<button class="primary syncbtn" data-act="syncNow"' + (st.can ? '' : ' disabled') + (working ? ' aria-busy="true"' : '') + '>' +
     (working ? '<span class="spin" aria-hidden="true"></span>Synchronizing...' : PHONE_ICON + 'Synchronize') + '</button>' +
     '<p class="status' + (m && m.err ? ' err' : '') + '" role="status">' + esc(m ? m.text : st.note) + '</p>' +
+    (st.canOpen ? '<div class="btns start"><button data-act="pairOpen"' + (working ? ' disabled' : '') + '>Pair device</button></div>' : '') +
     (st.pair ? '<div class="btns start">' + st.pair.map((p) => '<button data-act="pairPeer" data-key="' + esc(p.key) + '"' + (sy.busy ? ' disabled' : '') + '>Pair ' + esc(p.name) + '</button>').join('') + '</div>' : '') +
     (n && n.last ? '<p><small>Last synchronized ' + esc(fmtStamp(new Date(n.last).toISOString())) + '</small></p>' : '') +
     (n && n.trusted ? '<div class="btns start"><button class="danger" data-act="forgetPeer">Forget trusted device</button></div>' : '');
@@ -671,8 +669,8 @@ function render() {
   const tab = (id, label) => `<button role="tab" data-act="tab" data-tab="${id}" aria-selected="${S.tab === id}">${label}</button>`;
   root.className = 'shell';
   if (S.settings) {
-    root.innerHTML = `${banner()}<section class="pane full" id="pane-settings" aria-label="Settings">${settingsView()}</section>`;
-  } else root.innerHTML = `${banner()}${futureWarning()}<div class="pager" data-tab="${S.tab}"><div class="track">
+    root.innerHTML = `${roTag()}<section class="pane full" id="pane-settings" aria-label="Settings">${settingsView()}</section>`;
+  } else root.innerHTML = `${roTag()}${futureWarning()}<div class="pager" data-tab="${S.tab}"><div class="track">
     <section class="pane" id="pane-calendar" aria-label="Calendar">${calView()}</section>
     <section class="pane" id="pane-balance" aria-label="Balance">${balView()}</section></div></div>
     <nav class="tabs" role="tablist" aria-label="Sections">${tab('calendar', 'Calendar')}${tab('balance', 'Balance')}</nav>`;
@@ -694,7 +692,7 @@ const acts = {
   exportFirst: exportCurrent,
   confirmImport, toggleWriter,
   enableWriter: () => setRole(false),
-  syncNow: () => runSync(), pairPeer: (el) => pairWith(el.dataset.key), renameDev, forgetPeer,
+  syncNow: () => runSync(), pairOpen: () => post({ action: 'pairwin' }), pairPeer: (el) => pairWith(el.dataset.key), renameDev, forgetPeer,
   askYes: () => answer(true), askNo: () => answer(false),
 };
 const submits = { setup: submitSetup, day: submitDay, pay: submitPay, setupEdit: submitSetupEdit, rename: submitRename };
