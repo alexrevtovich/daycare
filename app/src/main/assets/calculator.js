@@ -92,7 +92,8 @@ export function parseCents(text, max = MAX_PAYMENT) {
 
 // ---------------------------------------------------------------- ledger record and snapshot
 export const KEY = 'daycare.ledger';
-export const VERSION = 1;
+export const VERSION = 2; // stored record; 2 added `sync` (v1 records migrate on load)
+export const SNAPSHOT_VERSION = 2; // snapshot files and the Wi-Fi transfer format; v1 files still import
 export const DEFAULT_ZONE = 'America/New_York';
 export const MAX_NOTE = 1000;
 export const MAX_FILE = 5 * 1024 * 1024; // largest snapshot file accepted
@@ -100,7 +101,10 @@ export const MAX_RECORD = 4 * 1024 * 1024; // largest ledger we will save, so it
 export const recordTooLarge = (text) => new TextEncoder().encode(text).length > MAX_RECORD;
 const FORMAT = 'daycare-ledger', MAX_ITEMS = 100000;
 
-export const emptyLedger = () => ({ version: VERSION, readOnly: false, updatedAt: null, settings: null, payments: [], overrides: {} });
+export const MAX_REVISION = 1000000000;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const unlinked = () => ({ ledgerId: null, revision: 0 }); // legacy data and viewers that have not synchronized yet
+export const emptyLedger = () => ({ version: VERSION, readOnly: false, updatedAt: null, settings: null, payments: [], overrides: {}, sync: unlinked() });
 
 const validZone = (z) => { try { new Intl.DateTimeFormat('en-US', { timeZone: z }); return typeof z === 'string' && z !== ''; } catch (e) { return false; } };
 const isObj = (o) => o !== null && typeof o === 'object' && !Array.isArray(o);
@@ -135,6 +139,12 @@ function checkSettings(st) {
   return null;
 }
 
+export function checkSync(y) { // { ledgerId, revision }: shared history identity, never a device secret
+  if (!isObj(y) || !Number.isInteger(y.revision) || y.revision < 0 || y.revision > MAX_REVISION) return 'Sync data is invalid.';
+  if (y.ledgerId === null) return y.revision === 0 ? null : 'Sync data is inconsistent.';
+  return typeof y.ledgerId === 'string' && UUID.test(y.ledgerId) && y.revision >= 1 ? null : 'Sync data is invalid.';
+}
+
 function checkPayments(list) {
   if (!Array.isArray(list) || list.length > MAX_ITEMS) return fail('Payments are invalid.');
   const ids = new Set(), out = [];
@@ -161,7 +171,8 @@ function checkOverride(date, o) {
 function migrate(raw) {
   if (!isObj(raw) || !Number.isInteger(raw.version) || raw.version < 1) throw new Error('Saved data is unreadable.');
   if (raw.version > VERSION) throw new Error('Saved data comes from a newer app version.');
-  // Future migrations go here: while (raw.version < VERSION) raw = steps[raw.version](raw);
+  const steps = { 1: (r) => ({ ...r, version: 2, sync: unlinked() }) };
+  while (raw.version < VERSION) raw = steps[raw.version](raw);
   return raw;
 }
 
@@ -182,16 +193,38 @@ export function parseRecord(text) {
     if (e) return fail(e);
     if (o.status !== 'default' || o.note) overrides[d] = { status: o.status, note: o.note ?? '' }; // default without a note is dropped
   }
-  const ledger = { version: VERSION, readOnly: r.readOnly, updatedAt: r.updatedAt, settings: r.settings, payments: pay.payments, overrides };
+  const bad = checkSync(r.sync);
+  if (bad) return fail(bad);
+  const ledger = { version: VERSION, readOnly: r.readOnly, updatedAt: r.updatedAt, settings: r.settings, payments: pay.payments, overrides, sync: { ledgerId: r.sync.ledgerId, revision: r.sync.revision } };
   if (ledger.settings) { try { compute(ledger, todayIn(ledger.settings.zone)); } catch (e) { return fail(e.message); } }
   return { ledger };
+}
+
+// ---- shared business data: the one serialization that is hashed (SHA-256 of its UTF-8 text) to compare phones ----
+// {"v":1,"settings":[start,openingCents,zone],"payments":[[id,date,cents,note,createdAt]...sorted by id],"overrides":[[date,status,note]...sorted by date]}
+// It excludes the role, updatedAt, sync metadata and every device-local value, so equal content always hashes equally.
+export function canonical(ledger) {
+  const s = ledger.settings, by = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  return JSON.stringify({
+    v: 1, settings: [s.start, s.openingCents, s.zone],
+    payments: [...ledger.payments].sort((a, b) => by(a.id, b.id)).map((p) => [p.id, p.date, p.cents, p.note, p.createdAt]),
+    overrides: Object.keys(ledger.overrides).sort(by).map((d) => [d, ledger.overrides[d].status, ledger.overrides[d].note]),
+  });
+}
+
+/** Sync metadata for a restored file. An editing phone never rolls its own ledger's counter back. */
+export function restoredSync(cur, inc, wasEditing) {
+  if (!wasEditing || !cur.ledgerId) return { ...inc };
+  if (inc.ledgerId === null || inc.ledgerId === cur.ledgerId) return { ledgerId: cur.ledgerId, revision: Math.max(cur.revision, inc.revision) + 1 };
+  return { ...inc }; // the user explicitly replaced the ledger with a different one
 }
 
 // ---- snapshot ----
 export function makeSnapshot(ledger, exportedAt) { // readOnly is a local role and is never exported
   const s = ledger.settings;
   return {
-    format: FORMAT, version: VERSION, exportedAt,
+    format: FORMAT, version: SNAPSHOT_VERSION, exportedAt,
+    sync: { ledgerId: ledger.sync.ledgerId, revision: ledger.sync.revision },
     settings: { start: s.start, openingCents: s.openingCents, zone: s.zone },
     payments: ledger.payments.map((p) => ({ id: p.id, date: p.date, cents: p.cents, note: p.note, createdAt: p.createdAt })),
     overrides: Object.keys(ledger.overrides).sort().map((d) => ({ date: d, status: ledger.overrides[d].status, note: ledger.overrides[d].note })),
@@ -206,8 +239,10 @@ export function parseSnapshot(text, now = new Date()) {
   try { s = JSON.parse(text); } catch (e) { return fail('This is not a valid JSON file.'); }
   if (!isObj(s) || s.format !== FORMAT) return fail('This is not a Daycare snapshot.');
   if (!Number.isInteger(s.version) || s.version < 1) return fail('Unknown snapshot version.');
-  if (s.version > VERSION) return fail('This snapshot was made by a newer app version. Update the app first.');
+  if (s.version > SNAPSHOT_VERSION) return fail('This snapshot was made by a newer app version. Update the app first.');
   if (!validTime(s.exportedAt)) return fail('Snapshot time is missing or invalid.');
+  const sync = s.version === 1 ? unlinked() : s.sync, badSync = checkSync(sync);
+  if (badSync) return fail(badSync);
   const bad = checkSettings(s.settings);
   if (bad) return fail(bad);
   const pay = checkPayments(s.payments);
@@ -227,7 +262,7 @@ export function parseSnapshot(text, now = new Date()) {
   const { start, openingCents, zone } = s.settings;
   const limit = [todayIn(zone, new Date(s.exportedAt)), todayIn(zone, now)].sort()[0]; // never after the export day or today
   if (pay.payments.some((p) => p.date > limit)) return fail('A payment is dated in the future or after the snapshot was taken.');
-  const ledger = { version: VERSION, readOnly: true, updatedAt: s.exportedAt, settings: { start, openingCents, zone }, payments: pay.payments, overrides };
+  const ledger = { version: VERSION, readOnly: true, updatedAt: s.exportedAt, settings: { start, openingCents, zone }, payments: pay.payments, overrides, sync: { ledgerId: sync.ledgerId, revision: sync.revision } };
   try { compute(ledger, todayIn(zone)); } catch (e) { return fail('Snapshot amounts or dates are outside the supported range.'); }
   return { ledger, exportedAt: s.exportedAt };
 }

@@ -5,8 +5,9 @@ import * as L from '../app/src/main/assets/calculator.js';
 const C = L;
 const { equal: eq, deepEqual: deepEq, ok } = assert;
 
+const LEDGER = '3f2b8c1e-5d4a-4c6b-9e7f-0a1b2c3d4e5f';
 const sample = () => ({
-  version: 1, readOnly: false, updatedAt: '2026-12-22T09:00:00.000Z',
+  version: 2, readOnly: false, updatedAt: '2026-12-22T09:00:00.000Z', sync: { ledgerId: LEDGER, revision: 3 },
   settings: { start: '2026-12-21', openingCents: 1000, zone: 'America/New_York' },
   payments: [{ id: 'a', date: '2026-12-21', cents: 4700, note: 'cash', createdAt: '2026-12-21T15:00:00.000Z' },
     { id: 'b', date: '2026-12-22', cents: 4700, note: '', createdAt: '2026-12-22T15:00:00.000Z' }],
@@ -35,7 +36,7 @@ for (const [name, fn] of [
   }],
   ['corrupt or inconsistent snapshots are rejected', () => {
     const bad = {
-      'not json': '{oops', 'wrong format': mutate((s) => { s.format = 'x'; }), 'newer version': mutate((s) => { s.version = 2; }),
+      'not json': '{oops', 'wrong format': mutate((s) => { s.format = 'x'; }), 'newer version': mutate((s) => { s.version = 3; }),
       'bad time': mutate((s) => { s.exportedAt = 'nope'; }), 'bad start': mutate((s) => { s.settings.start = '2026-02-30'; }),
       'start out of range': mutate((s) => { s.settings.start = '1990-01-01'; }), 'bad zone': mutate((s) => { s.settings.zone = 'Mars/Base'; }),
       'negative opening': mutate((s) => { s.settings.openingCents = -1; }),
@@ -113,5 +114,49 @@ for (const [name, fn] of [
   ['shared calculation uses payments, opening credit and statuses', () => {
     const r = L.compute(sample(), '2026-12-22');
     eq(r.total, 10400); eq(r.fundedDays, 2); eq(r.paidThrough, '2026-12-22'); eq(C.RATE, 4700);
+  }],
+  ['v1 records and v1 snapshot files still load, as unlinked data', () => {
+    const v1 = rec((r) => { r.version = 1; delete r.sync; });
+    const r = L.parseRecord(v1);
+    ok(!r.error, r.error);
+    eq(r.ledger.version, 2); deepEq(r.ledger.sync, { ledgerId: null, revision: 0 });
+    eq(r.ledger.payments.length, 2);
+    const old = mutate((x) => { x.version = 1; delete x.sync; });
+    const i = parse(old);
+    ok(!i.error, i.error);
+    deepEq(i.ledger.sync, { ledgerId: null, revision: 0 });
+  }],
+  ['snapshots carry the ledger identity and revision; sync data is validated', () => {
+    deepEq(JSON.parse(snap()).sync, { ledgerId: LEDGER, revision: 3 });
+    deepEq(parse(snap()).ledger.sync, { ledgerId: LEDGER, revision: 3 });
+    for (const [name, y] of Object.entries({
+      'bad id': { ledgerId: 'x', revision: 3 }, 'id without revision': { ledgerId: LEDGER, revision: 0 }, 'revision without id': { ledgerId: null, revision: 2 },
+      negative: { ledgerId: LEDGER, revision: -1 }, fractional: { ledgerId: LEDGER, revision: 1.5 }, huge: { ledgerId: LEDGER, revision: 2e9 }, missing: undefined,
+    })) {
+      ok(parse(mutate((x) => { x.sync = y; })).error, 'snapshot ' + name);
+      ok(L.parseRecord(rec((x) => { x.sync = y; })).error, 'record ' + name);
+    }
+    ok(!parse(mutate((x) => { x.sync = { ledgerId: null, revision: 0 }; })).error);
+  }],
+  ['content hash input is deterministic and excludes role, times and sync metadata', () => {
+    const a = sample(), b = sample();
+    b.payments.reverse(); b.readOnly = true; b.updatedAt = '2030-01-01T00:00:00.000Z'; b.sync = { ledgerId: null, revision: 0 };
+    eq(L.canonical(a), L.canonical(b));
+    b.payments[0].cents += 1;
+    ok(L.canonical(a) !== L.canonical(b));
+    const c = sample(); c.overrides['2026-12-25'].note = 'other';
+    ok(L.canonical(a) !== L.canonical(c));
+    const d = sample(); d.settings.openingCents += 1;
+    ok(L.canonical(a) !== L.canonical(d));
+    ok(!L.canonical(a).includes(LEDGER));
+  }],
+  ['restoring never rolls an editing phone back; a read-only phone takes the file as it is', () => {
+    const cur = { ledgerId: LEDGER, revision: 7 }, same = (r) => ({ ledgerId: LEDGER, revision: r }), other = { ledgerId: '11111111-1111-4111-8111-111111111111', revision: 2 };
+    deepEq(L.restoredSync(cur, same(4), true), same(8)); // older file, same ledger: a new revision
+    deepEq(L.restoredSync(cur, same(9), true), same(10));
+    deepEq(L.restoredSync(cur, { ledgerId: null, revision: 0 }, true), same(8)); // legacy file keeps the editing phone's ledger
+    deepEq(L.restoredSync(cur, other, true), other); // explicit replacement by another ledger
+    deepEq(L.restoredSync(cur, same(4), false), same(4)); // read-only phones mirror the file
+    deepEq(L.restoredSync({ ledgerId: null, revision: 0 }, same(4), true), same(4));
   }],
 ]) test(name, fn);

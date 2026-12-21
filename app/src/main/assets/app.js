@@ -1,4 +1,5 @@
 import * as C from './calculator.js';
+import * as Y from './sync.js';
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -9,7 +10,8 @@ const fmtLong = (iso) => dateFmt(iso, { weekday: 'long', month: 'long', day: 'nu
 const fmtStamp = (iso) => new Date(iso).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
 
 // S.data is the ledger record exactly as stored; S.raw is the text last read from or written to localStorage.
-const S = { data: null, raw: null, today: null, month: null, tab: 'calendar', res: null, fatal: null };
+const S = { data: null, raw: null, today: null, month: null, tab: 'calendar', settings: false, scroll: {}, res: null, fatal: null,
+  net: null, probe: null, sync: { busy: false, msg: null, waiting: null }, probing: false, probeTimer: 0, probeGen: 0 };
 const zone = () => (S.data && S.data.settings ? S.data.settings.zone : C.DEFAULT_ZONE);
 const canEdit = () => !S.data.readOnly;
 const dlg = $('#dlg');
@@ -37,7 +39,17 @@ function persist(next) { // throws on any problem and leaves both storage and S.
   localStorage.setItem(C.KEY, text);
   S.raw = text; S.data = next;
 }
-function commit(next) { persist({ ...next, updatedAt: new Date().toISOString() }); render(); }
+function commit(next) { // every committed change to shared data is exactly one new revision; an unchanged save is not a change
+  const cur = S.data, changed = !cur.settings || C.canonical(next) !== C.canonical(cur);
+  persist({ ...next, updatedAt: changed ? new Date().toISOString() : cur.updatedAt,
+    sync: changed ? { ledgerId: cur.sync.ledgerId || C.newId(window.crypto), revision: cur.sync.revision + 1 } : cur.sync });
+  render();
+}
+function ensureLedger() { // the editing phone names the shared ledger once (legacy data gets its identity here); idempotent
+  const d = S.data;
+  if (S.fatal || !d.settings || d.readOnly || d.sync.ledgerId) return;
+  try { persist({ ...d, sync: { ledgerId: C.newId(window.crypto), revision: d.sync.revision + 1 } }); } catch (e) { /* tried again at the next edit or sync */ }
+}
 const saveError = (e) => `Could not save: ${e.message} Your entry is still here. Retry, or export a backup first.`;
 
 // ---------- state ----------
@@ -69,12 +81,12 @@ function summary(r) { // the same block heads both tabs
     ${r.due > 0
       ? `<p class="due">Amount due through today <b>${money(r.due)}</b></p>
          <p>Applied toward next unpaid day <b>${money(r.remainder)}</b></p>`
-      : `<p>Leftover balance <b>${money(r.remainder)}</b><br><small>after reserving all fully covered days</small></p>`}
+      : `<p>Leftover balance <b>${money(r.remainder)}</b></p>`}
     ${S.today < s.start ? `<p><small>Tracking starts ${esc(fmtShort(s.start))}.</small></p>` : ''}
   </section>`;
 }
 const banner = () => (canEdit() ? '' :
-  `<p class="banner" role="status"><b>Read-only copy.</b> ${S.data.updatedAt ? 'Snapshot from ' + esc(fmtStamp(S.data.updatedAt)) + '. ' : ''}Enable editing in Balance only if this phone is the writer.</p>`);
+  `<p class="banner" role="status"><b>Read-only copy.</b> ${S.data.updatedAt ? 'Snapshot from ' + esc(fmtStamp(S.data.updatedAt)) + '. ' : ''}Enable editing in Settings only if this phone is the writer.</p>`);
 
 const futureWarning = () => (S.data.payments.some((p) => p.date > S.today) // saved data is never changed; the form still blocks new future dates
   ? '<p class="banner" role="status"><b>Check payment dates.</b> A saved payment is dated in the future and already counts toward coverage. Edit it in Balance if that is wrong.</p>' : '');
@@ -91,9 +103,7 @@ function setupView() {
       <p><small>For credit you already hold. If you owe money, pick the earliest unpaid date and enter any partial credit here. Do not re-enter payments already counted in this credit.</small></p>
       <p class="err" role="alert"></p>
       <div class="btns"><button class="primary" type="submit">Start tracking on ${esc(fmtShort(S.today))}</button></div>
-    </form>
-    <h2>Already tracking on another phone?</h2>
-    <button data-act="restore">Restore from file instead</button>`;
+    </form>`;
 }
 function parseOpening(text) {
   if (/^\s*\$?\s*(0*\.?0*)?\s*$/.test(text)) return { cents: 0 };
@@ -176,28 +186,36 @@ function submitDay(f) {
 // ---------- balance ----------
 const sortedPayments = () => [...S.data.payments].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : a.createdAt < b.createdAt ? 1 : -1));
 function balView() {
-  const s = S.data.settings, r = S.res, rw = canEdit();
+  const r = S.res, rw = canEdit();
   const list = sortedPayments().map((p) => `<li class="pay"><div><b class="amt">${money(p.cents)}</b> <span>${esc(fmtShort(p.date))}</span>${p.note ? `<br><small>${esc(p.note)}</small>` : ''}</div>
     ${rw ? `<div class="acts"><button data-act="editPay" data-id="${esc(p.id)}" aria-label="Edit payment of ${money(p.cents)} on ${esc(fmtShort(p.date))}">Edit</button>
     <button class="danger" data-act="delPay" data-id="${esc(p.id)}" aria-label="Delete payment of ${money(p.cents)} on ${esc(fmtShort(p.date))}">Delete</button></div>` : ''}</li>`).join('');
-  return `${summary(r)}
-    <p>Total cash paid: <b>${money(C.sumCents(S.data.payments))}</b>${s.openingCents ? `<br>Opening credit: <b>${money(s.openingCents)}</b> <small>(separate from cash history)</small>` : ''}</p>
+  return `<div class="bar"><h1>Balance</h1><button class="icon" data-act="settings" aria-label="Settings">⚙</button></div>
+    ${summary(r)}
     <h2>Payments</h2>
     ${rw ? '<button class="primary" data-act="addPay">Add payment</button>' : ''}
-    ${list ? `<ul class="plain">${list}</ul>` : '<p class="muted">No cash payments recorded yet.</p>'}
-    <h2>Setup</h2>
-    <p>Tracking since <b>${esc(fmtShort(s.start))}</b> at ${money(C.RATE)} per billable day. Weekdays only; closures and absences cost zero. Time zone: ${esc(s.zone)}.</p>
+    ${list ? `<ul class="plain">${list}</ul>` : '<p class="muted">No cash payments recorded yet.</p>'}`;
+}
+function settingsView() {
+  const s = S.data.settings, rw = canEdit();
+  return `<div class="bar"><button data-act="closeSettings">‹ Back</button><h1>Settings</h1></div>
+    <h2>Tracking</h2>
+    <dl class="kv">
+      <dt>Tracking start date</dt><dd>${esc(fmtShort(s.start))}</dd>
+      <dt>Opening credit</dt><dd>${money(s.openingCents)}</dd>
+      <dt>Daily rate</dt><dd>${money(C.RATE)}</dd>
+      <dt>Billing schedule</dt><dd>Weekdays only; closures and absences cost zero</dd>
+      <dt>Time zone</dt><dd>${esc(s.zone)}</dd>
+    </dl>
     ${rw ? '<button data-act="editSetup">Correct setup</button>' : ''}
-    <h2>Backup and two phones</h2>
-    <p>Uninstalling the app or clearing its data erases the ledger. Export a snapshot after payments and before updating.</p>
-    <p>Only one phone should edit. Transfer the snapshot file by hand (for example with Quick Share). Restoring replaces everything on the receiving phone and makes it read-only.</p>
+    ${syncView()}
+    <h2>Two phones</h2>
+    <p>Only one phone should edit. Synchronize over Wi-Fi to copy its data to the read-only phone. Uninstalling the app or clearing its data erases that phone's copy.</p>
     <p><b>This phone: ${rw ? 'can edit' : 'read-only'}.</b></p>
     <div class="btns start">
-      <button data-act="export">Export snapshot</button>
-      <button data-act="restore">Restore from file</button>
       <button data-act="toggleWriter">${rw ? 'Disable editing on this phone' : 'Enable editing on this phone'}</button>
     </div>
-    <p><small>Daycare 1.0 · all data stays on this phone.</small></p>`;
+    <p><small>Daycare 1.1 · data stays on your two phones.</small></p>`;
 }
 
 // ---------- payments ----------
@@ -238,7 +256,7 @@ function submitPay(f) {
     C.compute(next, S.today);
     commit(next);
     closeDlg();
-    toast('Payment saved. Export a backup from Balance when convenient.');
+    toast('Payment saved. Synchronize the other phone when convenient.');
   } catch (e) {
     btn.disabled = false;
     bad(e.code === 'range' ? e.message : saveError(e));
@@ -296,12 +314,8 @@ function submitSetupEdit(f) {
 }
 
 // ---------- two-phone transfer ----------
-function exportWarn() {
-  openDlg(`<h2>Export snapshot</h2>
-    <p>The file is plain readable text and includes private notes. Share it only on purpose, with the other parent.</p>
-    <div class="btns"><button data-act="closeDlg">Cancel</button><button class="primary" data-act="doExport">Choose where to save</button></div>`);
-}
 const noHost = new URLSearchParams(location.search).has('nohost'); // set by the Android wrapper when file transfer is unsupported
+const net = !!host && !noHost; // Wi-Fi sync rides on the same narrow message channel
 const noTransfer = () => { toast('This Android System WebView cannot transfer files. Update Android System WebView and reopen the app.'); };
 function saveText(name, text) {
   if (noHost) { noTransfer(); return; }
@@ -324,6 +338,7 @@ if (host) {
     const m = JSON.parse(e.data);
     if (m.type === 'exported') toast(m.ok ? 'Snapshot saved' : m.error === 'cancel' ? 'Export cancelled' : 'Export failed: ' + m.error);
     if (m.type === 'imported') onFileText(m.text, m.error);
+    netEvent(m);
   };
 }
 function onFileText(text, err) {
@@ -334,17 +349,9 @@ function onFileText(text, err) {
 function importError(msg) {
   openDlg(`<h2>Cannot restore</h2><p class="err">${esc(msg)}</p><p>Nothing was changed.</p><div class="btns"><button class="primary" data-act="closeDlg">OK</button></div>`);
 }
-let pending = null;
-function importPreview(r) {
-  pending = r;
-  const cur = S.data.settings ? S.data : null, inc = r.ledger;
+function compareTable(cur, inc, incLabel) { // this phone against the incoming ledger
   const row = (label, f) => `<tr><th scope="row">${label}</th><td>${cur ? f(cur, S.today) : '—'}</td><td>${f(inc, C.todayIn(inc.settings.zone))}</td></tr>`;
-  const older = cur && cur.updatedAt && C.isOlder(r.exportedAt, cur.updatedAt);
-  openDlg(`<h2>Replace ledger?</h2>
-    <p>Snapshot taken <b>${esc(fmtStamp(r.exportedAt))}</b>.</p>
-    ${older ? '<p class="err" role="alert">This snapshot is older than the latest change on this phone. Importing will discard newer entries.</p>' : ''}
-    ${S.fatal ? '<p class="err" role="alert">The data currently on this phone is unreadable. Export it first if you may need it.</p>' : ''}
-    <table><thead><tr><th></th><th>This phone</th><th>Snapshot</th></tr></thead><tbody>
+  return `<table><thead><tr><th></th><th>This phone</th><th>${incLabel}</th></tr></thead><tbody>
       ${row('Start date', (d) => esc(fmtShort(d.settings.start)))}
       ${row('Payments', (d) => d.payments.length)}
       ${row('Cash paid', (d) => money(C.sumCents(d.payments)))}
@@ -352,7 +359,18 @@ function importPreview(r) {
       ${row('Day exceptions', (d) => Object.keys(d.overrides).length)}
       ${row('Paid until', (d, t) => { const c = C.compute(d, t); return c.paidThrough ? esc(fmtShort(c.paidThrough)) : 'None'; })}
       ${row('Due today', (d, t) => money(C.compute(d, t).due))}
-    </tbody></table>
+    </tbody></table>`;
+}
+let pending = null;
+function importPreview(r) {
+  pending = r;
+  const cur = S.data.settings ? S.data : null;
+  const older = cur && cur.updatedAt && C.isOlder(r.exportedAt, cur.updatedAt);
+  openDlg(`<h2>Replace ledger?</h2>
+    <p>Snapshot taken <b>${esc(fmtStamp(r.exportedAt))}</b>.</p>
+    ${older ? '<p class="err" role="alert">This snapshot is older than the latest change on this phone. Importing will discard newer entries.</p>' : ''}
+    ${S.fatal ? '<p class="err" role="alert">The data currently on this phone is unreadable. Export it first if you may need it.</p>' : ''}
+    ${compareTable(cur, r.ledger, 'Snapshot')}
     <p>Everything on this phone is <b>replaced</b>, never merged. This phone becomes read-only afterward.</p>
     <p class="err" role="alert"></p>
     <div class="btns">${cur || (S.fatal && S.fatal.raw !== null) ? '<button data-act="exportFirst">Export current data first</button>' : ''}
@@ -361,8 +379,9 @@ function importPreview(r) {
 function confirmImport() {
   if (!pending) return;
   try {
-    persist(pending.ledger); // same single-write path; readOnly is set locally, never imported
-    S.fatal = null; S.tab = 'balance';
+    const sync = C.restoredSync(S.data.sync, pending.ledger.sync, canEdit() && !!S.data.settings); // an editing phone never rolls its ledger back
+    persist({ ...pending.ledger, sync }); // same single-write path; readOnly is set locally, never imported
+    S.fatal = null; S.tab = 'balance'; setSettings(false);
     S.today = C.todayIn(zone(), new Date()); S.month = S.today.slice(0, 7); // the new ledger may use another time zone
     pending = null;
     closeDlg(); render(); toast('Ledger replaced. This phone is read-only.');
@@ -380,10 +399,266 @@ function toggleWriter() {
     <div class="btns"><button data-act="closeDlg">Cancel</button><button class="primary" data-act="enableWriter">Enable editing</button></div>`);
 }
 
+// ---------- Wi-Fi synchronization: sync.js holds the protocol, WifiSync.kt the discovery, TLS and trust ----------
+const RECOVERY = 'daycare.recovery'; // the read-only phone's previous record, kept when a sync replaces its data
+const ERR = {
+  timeout: 'The other phone did not respond. Try again.', closed: 'The connection was interrupted. Try again.', unavailable: 'Could not reach the other phone.',
+  untrusted: 'The other phone does not trust this phone. Forget it on both phones and pair again.',
+  pairRefused: 'The other phone refused pairing. Open Settings there; if it is paired with another phone, forget that first.',
+  peerNewer: 'Update DayCare on this phone to synchronize.', peerOlder: 'Update DayCare on the other phone to synchronize.',
+  roles: 'One phone must be the editing phone and the other read-only.', busy: 'The other phone is busy. Try again.',
+  invalid: 'The other phone sent data that failed validation. Nothing was changed.', storage: 'Could not save the update. Existing data is unchanged.',
+  stale: 'Data changed during synchronization. Try again.', declined: 'Cancelled.', unready: 'The editing phone has no data to share yet.',
+};
+const REPLACE_WHY = {
+  adopt: 'This phone joins the editing phone\'s ledger.',
+  otherLedger: 'This phone holds a different ledger than the editing phone.',
+  ahead: 'This phone has newer data than the editing phone.',
+  diverged: 'The two phones disagree about the saved history.',
+};
+const errText = (code) => ERR[code] || 'Synchronization failed. Try again.';
+const post = (o) => host.postMessage(JSON.stringify(o));
+const chans = new Map(), opening = new Map();
+let connSeq = 0;
+const PROBE_MS = 6000; // while Settings is open, one small authenticated ping to the paired phone this often
+
+function note(text, err = false) { // short feedback in Settings, or a toast when Settings is not on screen
+  S.sync.msg = text ? { text, err } : null;
+  if (text && !S.settings) toast(text);
+  if (text && !err) setTimeout(() => { if (S.sync.msg && S.sync.msg.text === text) { S.sync.msg = null; if (S.settings) render(); } }, 4000); // success is shown briefly
+  if (S.settings) render();
+}
+function openChannel(sid) {
+  const ch = Y.makeChannel((frame) => post({ action: 'send', sid, frame }), () => { chans.delete(sid); post({ action: 'close', sid }); });
+  chans.set(sid, ch);
+  return ch;
+}
+function connect(spec) { // resolves once Kotlin has authenticated the peer: { ch, m }
+  const sid = 'c' + (++connSeq);
+  return new Promise((res, rej) => {
+    const timer = setTimeout(() => { opening.delete(sid); post({ action: 'close', sid }); rej(new Y.SyncError('unavailable')); }, 15000);
+    opening.set(sid, {
+      res: (m) => { clearTimeout(timer); res({ ch: openChannel(sid), m }); },
+      rej: (code) => { clearTimeout(timer); rej(new Y.SyncError(code)); },
+    });
+    post({ action: 'connect', sid, ...spec });
+  });
+}
+function netEvent(m) {
+  if (!net || typeof m.type !== 'string') return;
+  const sid = typeof m.sid === 'string' ? m.sid : '';
+  if (m.type === 'net') { S.net = m; if (S.settings) { probeTrusted(true); render(); } }
+  else if (m.type === 'open' || m.type === 'openFail') {
+    const o = opening.get(sid);
+    opening.delete(sid);
+    if (o) { if (m.type === 'open') o.res(m); else o.rej(typeof m.error === 'string' ? m.error : 'unavailable'); }
+    else if (m.type === 'open') post({ action: 'close', sid }); // nobody is waiting for it any more
+  } else if (m.type === 'incoming') incoming(m);
+  else if (m.type === 'frame') { const ch = chans.get(sid); if (ch) ch.push(m.frame); }
+  else if (m.type === 'closed') { const ch = chans.get(sid); chans.delete(sid); if (ch) ch.end('closed'); }
+}
+function setSettings(on) {
+  S.settings = on;
+  clearInterval(S.probeTimer); S.probeTimer = 0; S.probeGen++; S.probing = false; // a ping still in flight belongs to the earlier visit and is dropped
+  if (on) { S.scroll['pane-settings'] = 0; S.probe = null; S.probeTimer = setInterval(() => probeTrusted(), PROBE_MS); }
+  if (net) post({ action: 'net', ui: on }); // discovery and pairing run only while Settings is on screen
+  render();
+  if (on) probeTrusted();
+}
+
+// A dialog that answers a promise: pairing and replace confirmations.
+let asking = null;
+function ask(html, ms, onEnd) { // onEnd(cancel) lets the caller cancel this dialog, and only this one
+  if (dlg.open) return Promise.resolve(false); // never replace a dialog the person is using
+  return new Promise((res) => {
+    const a = { res, timer: setTimeout(() => answer(false), ms) };
+    asking = a;
+    if (onEnd) onEnd(() => { if (asking === a) answer(false); });
+    openDlg(html);
+  });
+}
+function answer(v) {
+  const a = asking;
+  if (!a) return;
+  asking = null; clearTimeout(a.timer); a.res(v); closeDlg();
+}
+dlg.addEventListener('close', () => { if (asking) answer(false); });
+
+const syncEnv = {
+  local: async () => ({ role: canEdit() ? 'admin' : 'viewer', name: S.net ? S.net.name : 'This phone', model: S.net ? S.net.model : '', ledger: S.data, raw: S.raw }),
+  shareable: async () => { ensureLedger(); if (!S.data.sync.ledgerId) throw new Y.SyncError('storage'); return S.data; },
+  claim: () => { if (S.sync.serving) return false; S.sync.serving = true; if (S.settings) render(); return true; }, release: () => { S.sync.serving = false; if (S.settings) render(); },
+  canPull: () => !S.sync.busy, startPull: () => { runSync(); },
+  confirm: async (parsed, relation, ch) => ask(
+    '<h2>Replace this phone\'s data?</h2>' + compareTable(S.data, parsed.ledger, 'Editing phone') +
+    '<p>' + (REPLACE_WHY[relation] || REPLACE_WHY.adopt) + ' A recovery copy of the current data is kept.</p><div class="btns"><button data-act="askNo">Cancel</button><button class="danger" data-act="askYes">Replace</button></div>', Y.T.confirm, (cancel) => { ch.onEnd = cancel; }),
+  apply(parsed, me) { // read-only phone only: one coherent write, the previous record kept as a recovery copy
+    if (S.raw !== me.raw) throw new Y.SyncError('stale');
+    if (!S.data.readOnly) throw new Y.SyncError('roles');
+    let prev = null;
+    try {
+      prev = localStorage.getItem(RECOVERY);
+      if (S.raw !== null) localStorage.setItem(RECOVERY, S.raw);
+      persist({ ...parsed.ledger, readOnly: true });
+    } catch (e) {
+      try { if (prev === null) localStorage.removeItem(RECOVERY); else localStorage.setItem(RECOVERY, prev); } catch (x) { /* the older copy may be lost only if storage is failing entirely */ }
+      throw new Y.SyncError('storage', e.message);
+    }
+    S.today = C.todayIn(zone(), new Date());
+    render();
+  },
+  confirmPair: (name, sas, ch) => {
+    return ask('<h2>Pair with ' + esc(name) + '?</h2><p>Both phones must show this code:</p><p class="sas">' + esc(sas.replace(/(.{4})(?=.)/g, '$1 ')) +
+      '</p><div class="btns"><button data-act="askNo">Cancel</button><button class="primary" data-act="askYes">Codes match</button></div>', Y.T.pair, (cancel) => { ch.onEnd = cancel; });
+  },
+};
+
+async function incoming(m) { // a peer connected to this phone
+  const ch = openChannel(m.sid);
+  try {
+    if (!m.trusted) {
+      await Y.pairing(ch, { ...syncEnv, trust: (name) => post({ action: 'trust', sid: m.sid, name }) }, String(m.sas || ''), false); // the screen shows the paired phone once Kotlin has stored it
+    } else {
+      const r = await Y.serve(ch, syncEnv);
+      if (r.result !== 'ping' && r.result !== 'nudged') served(r);
+    }
+  } catch (e) {
+    if (m.trusted) { if (S.sync.waiting && e.hello) served(null, e); } // the editing phone was waiting for this transfer
+    else if (e.code !== 'declined') note(errText(e.code), true);
+  } finally { ch.close(); }
+}
+function served(r, err) { // the outcome of a transfer this phone supplied
+  const w = S.sync.waiting;
+  if (w) { S.sync.waiting = null; if (err) w.rej(err); else w.res(r); return; }
+  if (r && (r.result === 'served' || r.result === 'same')) done(r.result);
+}
+function done(result, reason) {
+  if (result === 'updated' || result === 'served' || result === 'same') {
+    post({ action: 'synced' });
+    note(result === 'same' ? 'Up to date' : 'Synchronization successful');
+  } else note(errText(result === 'rejected' ? reason : result), true);
+}
+
+async function runSync() { // Synchronize: the read-only phone pulls; the editing phone asks the other phone to pull
+  if (S.sync.busy) return;
+  S.sync.busy = true; S.sync.msg = null; render();
+  let ch;
+  try {
+    ({ ch } = await connect({ target: 'trusted' }));
+    if (canEdit()) {
+      const finished = new Promise((res, rej) => {
+        const timer = setTimeout(() => rej(new Y.SyncError('timeout')), 100000);
+        S.sync.waiting = { res: (v) => { clearTimeout(timer); res(v); }, rej: (e) => { clearTimeout(timer); rej(e); } };
+      });
+      finished.catch(() => {}); // an early failure below reports itself; the timer must not raise a second error
+      await Y.nudge(ch, syncEnv);
+      ch.close();
+      const r = await finished;
+      done(r.result, r.reason);
+    } else {
+      const r = await Y.pull(ch, syncEnv);
+      done(r.result, r.reason);
+    }
+  } catch (e) { note(errText(e.code), true); }
+  finally { S.sync.busy = false; S.sync.waiting = null; if (ch) ch.close(); render(); }
+}
+async function pairWith(key) {
+  if (S.sync.busy) return;
+  S.sync.busy = true; S.sync.msg = null; render();
+  let ch;
+  try {
+    const c = await connect({ target: 'pair', key });
+    ch = c.ch;
+    await Y.pairing(ch, { ...syncEnv, trust: (name) => post({ action: 'trust', sid: c.m.sid, name }) }, String(c.m.sas || ''), true);
+  } catch (e) { note(e.code === 'declined' ? 'Pairing cancelled.' : errText(e.code), true); }
+  finally { S.sync.busy = false; if (ch) ch.close(); render(); }
+}
+async function probeTrusted(ifNeeded = false) { // is the paired phone really there, and compatible? (pinned TLS handshake plus a ping)
+  const n = S.net, p = n && n.wifi && n.trusted && n.peers.find((x) => x.trusted);
+  if (!p) { S.probe = null; S.probeGen++; S.probing = false; return; } // the phone is gone: a ping still in flight is stale
+  const old = S.probe && S.probe.key === p.key ? S.probe : null;
+  if (S.probing || S.sync.busy || S.sync.serving || (ifNeeded && old && old.ok)) return; // never during a transfer; a net event re-probes only a phone not yet known to answer; the timer re-probes the rest
+  S.probing = true;
+  const gen = S.probeGen;
+  let ch;
+  try {
+    ({ ch } = await connect({ target: 'trusted' }));
+    if (gen !== S.probeGen || S.sync.busy || S.sync.serving) return; // Settings closed or a transfer began meanwhile: no ping
+    const info = await Y.probe(ch);
+    if (gen !== S.probeGen) return;
+    S.probe = { key: p.key, ok: true, fails: 0, info };
+    post({ action: 'peer', name: info.name, model: info.model }); // the paired phone's current name, kept for when it is offline
+  } catch (e) {
+    if (gen !== S.probeGen) return;
+    const fails = (old ? old.fails : 0) + 1; // one lost ping is not enough to call the phone offline
+    S.probe = { key: p.key, ok: !!(old && old.ok) && fails < 2, fails, info: old && old.info };
+  } finally { if (gen === S.probeGen) S.probing = false; if (ch) ch.close(); if (S.settings) render(); }
+}
+
+function syncState() { // what Settings shows; one place so every state is explicit
+  const n = S.net, mine = canEdit() ? 'admin' : 'viewer';
+  const me = { online: !!(n && n.wifi), model: n ? n.model : '', name: n ? n.name : 'This phone' };
+  let you = { online: false, known: false, model: 'Second phone', name: '' }, note = '', can = false, pair = null;
+  if (n && !n.wifi) note = 'Wi-Fi not connected';
+  if (n && n.trusted) {
+    you = { online: false, known: true, model: n.trusted.model || '', name: n.trusted.name };
+    const p = n.wifi && n.peers.find((x) => x.trusted), pr = S.probe;
+    if (p && pr && pr.key === p.key && pr.ok) {
+      you.online = true;
+      you.name = pr.info.name; you.model = pr.info.model || you.model; // what the phone itself just said
+      if (pr.info.compat) note = errText(pr.info.compat);
+      else if (pr.info.role === mine) note = errText('roles');
+      else can = true;
+    }
+  } else if (n && n.wifi) {
+    const near = n.peers.filter((x) => !x.trusted);
+    if (near.length) { you = { online: true, known: true, model: near[0].model || '', name: near[0].name }; pair = near; note = 'Not paired'; }
+  }
+  return { me, you, note, can: can && !S.sync.busy && !S.sync.serving, pair };
+}
+const PHONE_ICON = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12a8 8 0 0 1 13.7-5.7L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 0 1-13.7 5.7L4 15.5M4 20v-4.5h4.5"/></svg>';
+function phoneArt(p, who) { // a CSS smartphone: filled teal screen and a green dot when online, outline only when offline
+  const label = who + ': ' + (p.online ? 'online' : p.known ? 'offline' : 'not connected');
+  return '<div class="phone' + (p.online ? ' on' : '') + '" role="img" aria-label="' + esc(label) + '"><span class="cam"></span><div class="screen">' +
+    '<span class="live"></span><span class="off">' + (p.known ? 'Offline' : 'Not connected') + '</span></div></div>';
+}
+function syncView() {
+  if (!net) return '';
+  const st = syncState(), sy = S.sync, n = S.net, m = sy.msg, { me, you } = st, working = sy.busy || sy.serving;
+  const line = (c, t) => '<div class="' + c + '">' + (t ? esc(t) : '') + '</div>';
+  const mine = me.model && me.model !== me.name;
+  const yours = you.model && you.model !== you.name;
+  return '<h2>Synchronization</h2><div class="phones">' +
+    phoneArt(me, 'This phone') + phoneArt(you, 'Second phone') +
+    line('model', mine || !me.name ? me.model : me.name) + line('model', yours || !you.name ? you.model : you.name) +
+    line('pname', mine ? me.name : '') + line('pname', yours ? you.name : '') +
+    '<div class="act"><button class="small" data-act="renameDev">Rename</button></div><div></div></div>' +
+    '<button class="primary syncbtn" data-act="syncNow"' + (st.can ? '' : ' disabled') + (working ? ' aria-busy="true"' : '') + '>' +
+    (working ? '<span class="spin" aria-hidden="true"></span>Synchronizing...' : PHONE_ICON + 'Synchronize') + '</button>' +
+    '<p class="status' + (m && m.err ? ' err' : '') + '" role="status">' + esc(m ? m.text : st.note) + '</p>' +
+    (st.pair ? '<div class="btns start">' + st.pair.map((p) => '<button data-act="pairPeer" data-key="' + esc(p.key) + '"' + (sy.busy ? ' disabled' : '') + '>Pair ' + esc(p.name) + '</button>').join('') + '</div>' : '') +
+    (n && n.last ? '<p><small>Last synchronized ' + esc(fmtStamp(new Date(n.last).toISOString())) + '</small></p>' : '') +
+    (n && n.trusted ? '<div class="btns start"><button class="danger" data-act="forgetPeer">Forget trusted device</button></div>' : '');
+}
+function renameDev() {
+  openDlg('<h2>Rename this phone</h2><form data-submit="rename" novalidate><label for="dev-name">Name shown to the other phone</label>' +
+    '<input id="dev-name" name="name" maxlength="30" autocomplete="off" value="' + esc(S.net ? S.net.name : '') + '">' +
+    '<div class="btns"><button type="button" data-act="closeDlg">Cancel</button><button class="primary" type="submit">Save</button></div></form>');
+}
+function submitRename(f) {
+  const name = f.name.value.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 30);
+  if (!name) return;
+  post({ action: 'rename', name });
+  closeDlg();
+}
+async function forgetPeer() {
+  if (await ask('<h2>Forget ' + esc(S.net && S.net.trusted ? S.net.trusted.name : 'this device') + '?</h2><p>Synchronization stops until the phones are paired again. No records change.</p>' +
+    '<div class="btns"><button data-act="askNo">Cancel</button><button class="danger" data-act="askYes">Forget</button></div>', 60000)) { S.probe = null; S.probeGen++; S.probing = false; post({ action: 'forget' }); }
+}
 // ---------- render and events ----------
 function render() {
   const root = $('#app');
-  const scrolls = [...root.querySelectorAll('.pane')].map((p) => p.scrollTop); // each screen keeps its scroll position
+  root.querySelectorAll('.pane').forEach((p) => { S.scroll[p.id] = p.scrollTop; }); // each screen keeps its scroll position
   root.className = '';
   if (S.fatal) {
     root.innerHTML = `<h1>Saved data cannot be used</h1><p class="err">${esc(S.fatal.msg)}</p>
@@ -395,11 +670,13 @@ function render() {
   try { S.res = C.compute(S.data, S.today); } catch (e) { root.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
   const tab = (id, label) => `<button role="tab" data-act="tab" data-tab="${id}" aria-selected="${S.tab === id}">${label}</button>`;
   root.className = 'shell';
-  root.innerHTML = `${banner()}${futureWarning()}<div class="pager" data-tab="${S.tab}"><div class="track">
+  if (S.settings) {
+    root.innerHTML = `${banner()}<section class="pane full" id="pane-settings" aria-label="Settings">${settingsView()}</section>`;
+  } else root.innerHTML = `${banner()}${futureWarning()}<div class="pager" data-tab="${S.tab}"><div class="track">
     <section class="pane" id="pane-calendar" aria-label="Calendar">${calView()}</section>
     <section class="pane" id="pane-balance" aria-label="Balance">${balView()}</section></div></div>
     <nav class="tabs" role="tablist" aria-label="Sections">${tab('calendar', 'Calendar')}${tab('balance', 'Balance')}</nav>`;
-  root.querySelectorAll('.pane').forEach((p, i) => { p.scrollTop = scrolls[i] || 0; });
+  root.querySelectorAll('.pane').forEach((p) => { p.scrollTop = S.scroll[p.id] || 0; });
 }
 
 const acts = {
@@ -411,13 +688,16 @@ const acts = {
   addPay: () => payDialog(null),
   editPay: (el) => payDialog(S.data.payments.find((p) => p.id === el.dataset.id)),
   delPay: (el) => delDialog(el.dataset.id), confirmDel: (el) => confirmDel(el.dataset.id),
+  settings: () => setSettings(true), closeSettings: () => setSettings(false),
   editSetup: setupEditDialog,
-  export: exportWarn, doExport, restore: pickFile,
+  doExport, restore: pickFile, // file buttons exist only on the unreadable-data screen
   exportFirst: exportCurrent,
   confirmImport, toggleWriter,
   enableWriter: () => setRole(false),
+  syncNow: () => runSync(), pairPeer: (el) => pairWith(el.dataset.key), renameDev, forgetPeer,
+  askYes: () => answer(true), askNo: () => answer(false),
 };
-const submits = { setup: submitSetup, day: submitDay, pay: submitPay, setupEdit: submitSetupEdit };
+const submits = { setup: submitSetup, day: submitDay, pay: submitPay, setupEdit: submitSetupEdit, rename: submitRename };
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
   if (!el || el.disabled) return;
@@ -494,7 +774,7 @@ document.addEventListener('click', (e) => { if (e.timeStamp - swipedAt < 150) { 
 document.addEventListener('submit', (e) => {
   e.preventDefault();
   const fn = submits[e.target.dataset.submit];
-  if (fn && (canEdit() || e.target.dataset.submit === 'setup')) fn(e.target);
+  if (fn && (canEdit() || ['setup', 'rename'].includes(e.target.dataset.submit))) fn(e.target);
 });
 document.addEventListener('input', (e) => {
   const f = e.target.form;
@@ -518,6 +798,7 @@ $('#file').addEventListener('change', (e) => {
 });
 window.daycareBack = () => { // called by the Android wrapper; true when the page used the back press
   if (dlg.open) { closeDlg(); return true; }
+  if (S.settings) { setSettings(false); return true; }
   if (S.data.settings && !S.fatal && S.tab !== 'calendar') { go('calendar'); return true; }
   return false;
 };
@@ -527,6 +808,8 @@ setInterval(refreshToday, 30000); // catches local midnight
 
 // ---------- boot ----------
 loadStore();
+ensureLedger();
+if (net) post({ action: 'net', ui: false });
 S.today = C.todayIn(zone(), new Date());
 S.month = S.today.slice(0, 7);
 render();

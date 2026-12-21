@@ -117,7 +117,9 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
 
   await t.test('stored record has the planned shape and no computed values', async () => {
     const rec = JSON.parse(await stored());
-    assert.deepEqual(Object.keys(rec).sort(), ['overrides', 'payments', 'readOnly', 'settings', 'updatedAt', 'version']);
+    assert.deepEqual(Object.keys(rec).sort(), ['overrides', 'payments', 'readOnly', 'settings', 'sync', 'updatedAt', 'version']);
+    assert.match(rec.sync.ledgerId, /^[0-9a-f-]{36}$/);
+    assert.equal(rec.sync.revision, 1);
     assert.deepEqual(rec.settings, { start: '2026-12-21', openingCents: 0, zone: 'America/New_York' });
   });
 
@@ -127,7 +129,8 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     const tx = await text();
     assert.match(tx, /Paid until Tue, Dec 22, 2026 \(inclusive\)/);
     assert.match(tx, /Leftover balance\s*\$6\.00/);
-    assert.match(tx, /after reserving all fully covered days/);
+    assert.doesNotMatch(tx, /after reserving|Total cash paid|Opening credit|Setup|Correct setup/);
+    assert.equal(await ev(`!!document.querySelector('#pane-balance [data-act=settings]')`), true);
     await shot('03-balance');
   });
 
@@ -174,7 +177,6 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     assert.equal(await payCount(), 1);
     await ev(`(() => { const f = document.querySelector('form[data-submit=pay]'); f.requestSubmit(); f.requestSubmit(); })()`); // double tap
     assert.equal(await payCount(), 2);
-    assert.match(await text(), /Total cash paid: \$200\.00/);
     assert.equal(JSON.parse(await stored()).payments.length, 2);
   });
 
@@ -197,12 +199,18 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
   });
 
   await t.test('setup correction previews before applying', async () => {
+    await click('[data-act=settings]');
+    assert.match(await text(), /Tracking start date\s*Mon, Dec 21, 2026/);
+    assert.match(await text(), /Daily rate\s*\$47\.00/);
+    await shot('06-settings');
     await click('[data-act=editSetup]');
     await fill('#e-start', '2026-12-23');
     const d = await dlgText();
     assert.match(d, /Now:/); assert.match(d, /After:/);
     await clickText('Cancel');
-    assert.match(await text(), /Tracking since\s*Mon, Dec 21, 2026/);
+    assert.match(await text(), /Tracking start date\s*Mon, Dec 21, 2026/);
+    assert.equal(await ev('window.daycareBack()'), true); // Android back leaves Settings first
+    assert.equal(await ev(`!!document.querySelector('[data-act=addPay]')`), true);
   });
 
   await t.test('failed save (quota) keeps the form, the old data and allows retry', async () => {
@@ -245,8 +253,6 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     assert.equal(await stored(), before);
     await importText(snap);
     await click('[data-act=confirmImport]');
-    const tx = await text();
-    assert.match(tx, /This phone: read-only/);
     assert.equal(await ev(`!!document.querySelector('[data-act=addPay]')`), false);
     assert.equal(await payCount(), 2); // same payments after import, not duplicated
     const rec = JSON.parse(await stored());
@@ -258,6 +264,7 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     assert.equal(JSON.parse(await stored()).payments.length, 2);
     await load(); // the role survives a restart
     await click('[data-tab=balance]');
+    await click('[data-act=settings]');
     assert.match(await text(), /This phone: read-only/);
     await click('[data-act=toggleWriter]');
     assert.match(await dlgText(), /Enable editing\?/);
@@ -292,7 +299,10 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     await setup('94.00');
     assert.match(await text(), /Paid until Tue, Dec 22, 2026/);
     await click('[data-tab=balance]');
-    assert.match(await text(), /Opening credit: \$94\.00/);
+    await click('[data-act=settings]');
+    assert.match(await text(), /Opening credit\s*\$94\.00/);
+    await clickText('‹ Back');
+    assert.doesNotMatch(await text(), /Opening credit/);
   });
 
   await t.test('a future-dated saved payment shows a warning and is left untouched', async () => {
@@ -406,26 +416,267 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     assert.match(await text(), /blocking local storage/);
   });
 
-  await t.test('Android host: export and import go through the narrow message protocol', async () => {
+  await t.test('Android host: file export and import remain only on the unreadable-data screen', async () => {
     await setup('', '#android');
     await click('[data-tab=balance]');
-    await click('[data-act=export]');
-    assert.match(await dlgText(), /private notes/);
+    await click('[data-act=settings]');
+    assert.equal(await ev("!!document.querySelector('[data-act=export], [data-act=restore], [data-act=doExport]')"), false, 'no file buttons in Settings');
+    const snap = await snapshotText();
+    await ev("localStorage.setItem('daycare.ledger', '{broken')");
+    await load('#android');
     await click('[data-act=doExport]');
-    const msgs = await ev('window.__host');
+    const msgs = (await ev('window.__host')).filter((m) => m.action !== 'net');
     assert.equal(msgs.length, 1);
     assert.equal(msgs[0].action, 'export');
-    assert.match(msgs[0].name, /^daycare-\d{4}-\d{2}-\d{2}\.daycare\.json$/);
-    assert.equal(JSON.parse(msgs[0].text).format, 'daycare-ledger');
-    assert.ok(!('readOnly' in JSON.parse(msgs[0].text)));
+    assert.equal(msgs[0].text, '{broken');
     await click('[data-act=restore]');
     assert.equal((await ev('window.__host')).at(-1).action, 'import');
-    await ev(`AndroidHost.onmessage({ data: JSON.stringify({ type: 'imported', text: ${JSON.stringify(msgs[0].text)} }) })`);
+    await ev(`AndroidHost.onmessage({ data: JSON.stringify({ type: 'imported', text: ${JSON.stringify(snap)} }) })`);
     assert.match(await dlgText(), /Replace ledger\?/);
     await clickText('Cancel');
     await ev(`AndroidHost.onmessage({ data: JSON.stringify({ type: 'imported', error: 'cancel' }) })`);
     assert.equal(await dlgText(), '');
     await ev(`AndroidHost.onmessage({ data: JSON.stringify({ type: 'imported', error: 'File is too large.' }) })`);
     assert.match(await dlgText(), /File is too large/);
+  });
+
+  await t.test('revision rises once per committed shared change, never for local-only actions', async () => {
+    await setup();
+    const rec = async () => JSON.parse(await stored());
+    assert.equal((await rec()).sync.revision, 1);
+    const id = (await rec()).sync.ledgerId;
+    await click('[data-tab=balance]');
+    await addPayment('50');
+    assert.equal((await rec()).sync.revision, 2);
+    await click('[data-tab=calendar]');
+    await click('[data-date="2026-12-23"]');
+    await submit('form[data-submit=day]'); // saved without a change
+    assert.equal((await rec()).sync.revision, 2);
+    await click('[data-date="2026-12-23"]');
+    await ev("document.querySelector('input[name=status][value=closed]').click()");
+    await submit('form[data-submit=day]');
+    assert.equal((await rec()).sync.revision, 3);
+    await click('[data-tab=balance]');
+    await click('[data-act=settings]');
+    await click('[data-act=toggleWriter]'); // role is local
+    assert.equal((await rec()).readOnly, true);
+    assert.equal((await rec()).sync.revision, 3);
+    await click('[data-act=toggleWriter]'); await click('[data-act=enableWriter]');
+    await load(); // restart: nothing changes
+    const r = await rec();
+    assert.deepEqual(r.sync, { ledgerId: id, revision: 3 });
+  });
+
+  await t.test('existing records migrate: the editing phone gets a ledger ID, a read-only phone stays unlinked', async () => {
+    const legacy = (readOnly) => JSON.stringify({ version: 1, readOnly, updatedAt: '2026-12-20T10:00:00.000Z',
+      settings: { start: '2026-12-01', openingCents: 500, zone: 'America/New_York' },
+      payments: [{ id: 'p1', date: '2026-12-02', cents: 4700, note: 'kept', createdAt: '2026-12-02T10:00:00.000Z' }],
+      overrides: { '2026-12-03': { status: 'closed', note: 'holiday' } } });
+    await fresh();
+    await ev('localStorage.setItem("daycare.ledger", ' + JSON.stringify(legacy(false)) + ')');
+    await load();
+    let r = JSON.parse(await stored());
+    assert.equal(r.version, 2); assert.equal(r.sync.revision, 1); assert.match(r.sync.ledgerId, /^[0-9a-f-]{36}$/);
+    assert.equal(r.payments[0].note, 'kept'); assert.equal(r.overrides['2026-12-03'].note, 'holiday'); assert.equal(r.settings.openingCents, 500);
+    const id = r.sync.ledgerId;
+    await load();
+    assert.equal(JSON.parse(await stored()).sync.ledgerId, id, 'idempotent');
+    await ev('localStorage.setItem("daycare.ledger", ' + JSON.stringify(legacy(true)) + ')');
+    await load();
+    assert.equal(await stored(), legacy(true), 'a read-only phone is not rewritten');
+    assert.match(await text(), /December 2026/);
+  });
+
+  await t.test('Wi-Fi sync screens and flows through the host message protocol', async () => {
+    await setup('', '#android');
+    await ev('(() => { const real = window.setInterval; window.setInterval = (fn, ms) => (ms === 6000 ? (window.__tick = fn, 99999) : real(fn, ms)); })()'); // the probe timer is fired by hand
+    const tick = () => ev('window.__tick()');
+    const sent = () => ev('window.__host');
+    const emit = (o) => ev('AndroidHost.onmessage({ data: ' + JSON.stringify(JSON.stringify(o)) + ' })');
+    const until = async (fn, what) => { for (let i = 0; i < 80; i++) { const v = await fn(); if (v) return v; await sleep(40); } throw new Error('waiting for ' + what + '\n' + await text()); };
+    const frameOf = (sid, t) => until(async () => (await sent()).find((m) => m.action === 'send' && m.sid === sid && m.frame.t === t), t + ' on ' + sid).then((m) => m.frame);
+    const connectMsg = (target, nth = 0) => until(async () => (await sent()).filter((m) => m.action === 'connect' && m.target === target)[nth], 'connect ' + target);
+    const frame = (sid, f) => emit({ type: 'frame', sid, frame: f });
+    const syncDisabled = () => ev("document.querySelector('[data-act=syncNow]').disabled");
+    const base = { type: 'net', name: 'Alexey', model: 'Galaxy S26', wifi: true, trusted: null, peers: [], last: null };
+
+    await click('[data-tab=balance]');
+    await click('[data-act=settings]');
+    assert.ok((await sent()).some((m) => m.action === 'net' && m.ui === true), 'discovery starts with Settings');
+    const cols = () => ev("JSON.stringify({ on: [...document.querySelectorAll('.phone')].map((p) => p.classList.contains('on')), model: [...document.querySelectorAll('.phones .model')].map((e) => e.textContent), pname: [...document.querySelectorAll('.phones .pname')].map((e) => e.textContent), off: [...document.querySelectorAll('.phone .off')].map((e) => e.textContent), rename: document.querySelectorAll('[data-act=renameDev]').length })").then(JSON.parse);
+    assert.deepEqual((await cols()).on, [false, false], 'nothing known yet'); assert.equal(await syncDisabled(), true);
+    assert.equal((await ev("document.querySelector('.syncbtn').offsetHeight")) >= 52, true, 'Synchronize is at least 52px tall');
+    await emit(base);
+    let c = await cols();
+    assert.deepEqual(c.on, [true, false]); assert.deepEqual(c.model, ['Galaxy S26', 'Second phone']); assert.deepEqual(c.pname, ['Alexey', '']);
+    assert.equal(c.off[1], 'Not connected'); assert.equal(c.rename, 1, 'only this phone can be renamed');
+    assert.equal(await ev("(() => { const a = document.querySelectorAll('.phone'); return a[0].getBoundingClientRect().top === a[1].getBoundingClientRect().top && a[0].offsetWidth === a[1].offsetWidth && a[0].offsetHeight === a[1].offsetHeight; })()"), true, 'both phones are aligned and identical in size');
+    assert.equal(await ev("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), true, 'no horizontal scrolling');
+    await emit({ ...base, wifi: false });
+    assert.match(await text(), /Wi-Fi not connected/); assert.equal(await syncDisabled(), true);
+    assert.deepEqual((await cols()).on, [false, false], 'without Wi-Fi both phones are outlines');
+    await emit({ ...base, peers: [{ key: 'k1', name: 'Elissa', model: 'Galaxy S23', trusted: false }] });
+    c = await cols();
+    assert.deepEqual(c.on, [true, true]); assert.deepEqual(c.model, ['Galaxy S26', 'Galaxy S23']); assert.deepEqual(c.pname, ['Alexey', 'Elissa']);
+    assert.match(await text(), /Not paired/); assert.equal(await syncDisabled(), true);
+    assert.equal(await ev("document.querySelector('[data-act=pairPeer]').textContent"), 'Pair Elissa');
+    assert.doesNotMatch(await text(), /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/, 'no IP addresses on screen');
+    await shot('07-sync-unpaired');
+
+    // pairing: both people approve the same code
+    await click('[data-act=pairPeer]');
+    const pc = await connectMsg('pair');
+    assert.equal(pc.key, 'k1');
+    await emit({ type: 'open', sid: pc.sid, sas: '0123456789abcdef0123' });
+    await frameOf(pc.sid, 'pair');
+    await frame(pc.sid, { t: 'pair', proto: 1, name: 'Elissa' });
+    await until(async () => /0123 4567 89ab cdef 0123/.test(await dlgText()), 'pairing code');
+    await click('[data-act=askYes]');
+    await frameOf(pc.sid, 'pairok');
+    assert.equal((await sent()).some((m) => m.action === 'trust'), false, 'not trusted before the other person approves');
+    await frame(pc.sid, { t: 'pairok' });
+    const tr = await until(async () => (await sent()).find((m) => m.action === 'trust'), 'trust');
+    assert.deepEqual([tr.sid, tr.name], [pc.sid, 'Elissa']);
+
+    // trusted peer: probed before Synchronize is enabled
+    const trusted = { ...base, trusted: { name: 'Elissa', model: '' }, peers: [{ key: 'k1', name: 'Elissa', model: 'Galaxy S23', trusted: true }] };
+    await emit(trusted);
+    const probe = await connectMsg('trusted');
+    assert.equal(await syncDisabled(), true);
+    await emit({ type: 'open', sid: probe.sid });
+    await frameOf(probe.sid, 'ping');
+    await frame(probe.sid, { t: 'pong', proto: 1, schema: 2, role: 'admin', name: 'Elissa', model: 'Galaxy S23' });
+    const peerMsg = await until(async () => (await sent()).find((m) => m.action === 'peer'), 'peer info remembered');
+    assert.deepEqual([peerMsg.name, peerMsg.model], ['Elissa', 'Galaxy S23']);
+    await until(async () => /Roles|One phone must be/.test(await text()), 'role conflict');
+    assert.equal(await syncDisabled(), true, 'two editing phones cannot synchronize');
+    await emit({ ...trusted, peers: [{ key: 'k2', name: 'Elissa', trusted: true }] });
+    const probe2 = await connectMsg('trusted', 1);
+    await emit({ type: 'open', sid: probe2.sid });
+    await frameOf(probe2.sid, 'ping');
+    await frame(probe2.sid, { t: 'pong', proto: 1, schema: 3, role: 'viewer', name: 'Elissa' });
+    await until(async () => /Update DayCare on this phone/.test(await text()), 'update needed');
+    assert.equal(await syncDisabled(), true);
+    await emit({ ...trusted, peers: [{ key: 'k3', name: 'Elissa', trusted: true }] });
+    const probe3 = await connectMsg('trusted', 2);
+    await emit({ type: 'open', sid: probe3.sid });
+    await frameOf(probe3.sid, 'ping');
+    await frame(probe3.sid, { t: 'pong', proto: 1, schema: 2, role: 'viewer', name: 'Elissa', model: 'Galaxy S23' });
+    await until(async () => !(await syncDisabled()), 'available');
+    c = await cols();
+    assert.deepEqual(c.on, [true, true]); assert.equal(c.model[1], 'Galaxy S23');
+    await shot('08-sync-available');
+
+    // editing phone: Synchronize nudges, the other phone pulls, the final acknowledgement completes it
+    await click('[data-act=syncNow]');
+    assert.match(await text(), /Synchronizing\.\.\./); assert.equal(await syncDisabled(), true);
+    assert.equal(await ev("!!document.querySelector('.syncbtn .spin')"), true, 'a loading indicator while synchronizing');
+    const nc = await connectMsg('trusted', 3);
+    await emit({ type: 'open', sid: nc.sid });
+    await frameOf(nc.sid, 'nudge');
+    await frame(nc.sid, { t: 'nudged' });
+    const led = JSON.parse(await stored()).sync;
+    await emit({ type: 'incoming', sid: 'i1', trusted: true });
+    await frame('i1', { t: 'hello', proto: 1, schema: 2, role: 'viewer', name: 'Elissa S23', ledgerId: null, revision: 0, hash: null });
+    const offer = await frameOf('i1', 'offer');
+    assert.equal(offer.relation, 'adopt'); assert.equal(offer.ledgerId, led.ledgerId); assert.equal(offer.revision, led.revision); assert.equal(offer.role, 'admin');
+    await frame('i1', { t: 'get' });
+    const snap = await frameOf('i1', 'snapshot');
+    assert.equal(JSON.parse(snap.text).sync.ledgerId, led.ledgerId);
+    assert.equal(snap.hash, offer.hash);
+    assert.match(await text(), /Synchronizing\.\.\./, 'not successful until the acknowledgement');
+    await frame('i1', { t: 'ack', ok: true, revision: snap.revision, hash: snap.hash });
+    await until(async () => /Synchronization successful/.test(await text()), 'success');
+    assert.ok((await sent()).some((m) => m.action === 'synced'));
+    assert.equal(JSON.parse(await stored()).sync.revision, led.revision, 'serving never changes the revision');
+    await shot('09-sync-success');
+
+    // read-only phone: pull a newer revision of its own ledger
+    await click('[data-act=toggleWriter]');
+    await emit({ ...trusted, peers: [{ key: 'k4', name: 'Elissa', trusted: true }] });
+    const probe4 = await connectMsg('trusted', 4);
+    await emit({ type: 'open', sid: probe4.sid });
+    await frameOf(probe4.sid, 'ping');
+    await frame(probe4.sid, { t: 'pong', proto: 1, schema: 2, role: 'admin', name: 'Elissa' });
+    await until(async () => !(await syncDisabled()), 'available as viewer');
+    const adminData = (id, rev) => ev("(async () => { const C = await import('/calculator.js'), Y = await import('/sync.js');" +
+      "const l = { version: 2, readOnly: false, updatedAt: '2026-12-21T16:00:00.000Z', settings: { start: '2026-12-21', openingCents: 0, zone: 'America/New_York' }," +
+      "payments: [{ id: 'z1', date: '2026-12-21', cents: 9400, note: '', createdAt: '2026-12-21T15:00:00.000Z' }], overrides: {}, sync: { ledgerId: " + JSON.stringify(id) + ", revision: " + rev + " } };" +
+      "return JSON.stringify({ meta: await Y.metaOf(l), text: JSON.stringify(C.makeSnapshot(l, new Date().toISOString())) }); })()").then(JSON.parse);
+    const pullFrom = async (nth, data) => {
+      await click('[data-act=syncNow]');
+      const pm = await connectMsg('trusted', nth);
+      await emit({ type: 'open', sid: pm.sid });
+      const hello = await frameOf(pm.sid, 'hello');
+      assert.equal(hello.role, 'viewer');
+      await frame(pm.sid, { t: 'offer', proto: 1, schema: 2, role: 'admin', name: 'Elissa S23', ...data.meta, relation: data.relation });
+      return pm.sid;
+    };
+    const other = await adminData('9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d', 4);
+    const oid = await pullFrom(5, { ...other, relation: 'otherLedger' });
+    await frameOf(oid, 'get');
+    await frame(oid, { t: 'snapshot', text: other.text, ...other.meta });
+    await until(async () => /different ledger/.test(await dlgText()), 'replace confirmation');
+    const beforeOther = await stored();
+    await click('[data-act=askNo]');
+    await until(async () => /Cancelled/.test(await text()), 'declined');
+    assert.equal(await stored(), beforeOther, 'declining changes nothing');
+    const good = await adminData(led.ledgerId, led.revision + 5);
+    const sid = await pullFrom(6, { ...good, relation: 'update' });
+    await frameOf(sid, 'get');
+    const before = await stored();
+    await frame(sid, { t: 'snapshot', text: good.text, ...good.meta, hash: '0'.repeat(64) });
+    await until(async () => /failed validation/.test(await text()), 'bad hash refused');
+    assert.equal(await stored(), before);
+    const sid2 = await pullFrom(7, { ...good, relation: 'update' });
+    await frameOf(sid2, 'get');
+    await frame(sid2, { t: 'snapshot', text: good.text, ...good.meta });
+    await until(async () => /Synchronization successful/.test(await text()), 'viewer success');
+    const rec = JSON.parse(await stored());
+    assert.deepEqual(rec.sync, { ledgerId: led.ledgerId, revision: led.revision + 5 });
+    assert.equal(rec.readOnly, true); assert.deepEqual(rec.payments.map((x) => x.id), ['z1']);
+    assert.equal(rec.settings.start, '2026-12-21');
+    assert.ok(await ev("localStorage.getItem('daycare.recovery') !== null"), 'recovery copy kept');
+    assert.ok((await frameOf(sid2, 'ack')).ok);
+    assert.doesNotMatch(await text(), /Export snapshot|Restore from file|Export previous data/, 'file buttons are gone from Settings');
+
+    // the second phone closes its app: it returns to an outline but is still remembered
+    await emit({ ...trusted, trusted: { name: 'Elissa', model: 'Galaxy S23' }, peers: [] }); // Kotlin has remembered the last model it was told
+    c = await cols();
+    assert.deepEqual(c.on, [true, false]); assert.equal(c.off[1], 'Offline'); assert.deepEqual([c.model[1], c.pname[1]], ['Galaxy S23', 'Elissa']);
+    await shot('08b-sync-offline'); assert.equal(await syncDisabled(), true);
+    // it returns: probed again, and a phone that stops answering goes offline after repeated failures (periodic probe)
+    await emit({ ...trusted, peers: [{ key: 'k5', name: 'Elissa', trusted: true }] });
+    const probe5 = await connectMsg('trusted', 8);
+    await emit({ type: 'open', sid: probe5.sid });
+    await frameOf(probe5.sid, 'ping');
+    await frame(probe5.sid, { t: 'pong', proto: 1, schema: 2, role: 'admin', name: 'Elissa', model: 'Galaxy S23' });
+    await until(async () => (await cols()).on[1], 'online again');
+    for (let k = 9; k <= 10; k++) {
+      await tick();
+      const pm = await connectMsg('trusted', k);
+      await emit({ type: 'openFail', sid: pm.sid, error: 'unavailable' });
+      if (k === 9) assert.equal((await cols()).on[1], true, 'one lost ping does not make the phone offline');
+    }
+    await until(async () => !(await cols()).on[1], 'offline after repeated failed probes');
+    assert.equal(await syncDisabled(), true);
+
+    // forgetting the trusted device
+    await click('[data-act=forgetPeer]');
+    assert.match(await dlgText(), /Forget Elissa\?/);
+    await click('[data-act=askYes]');
+    assert.ok((await sent()).some((m) => m.action === 'forget'));
+    await click('[data-act=renameDev]');
+    await fill('#dev-name', "Elissa's S23");
+    await submit('form[data-submit=rename]');
+    assert.ok((await sent()).some((m) => m.action === 'rename' && m.name === "Elissa's S23"));
+  });
+
+  await t.test('sync messages are ignored without the Android host, and pairing requests need Settings', async () => {
+    await setup();
+    await click('[data-tab=balance]');
+    assert.doesNotMatch(await text(), /Synchronization/);
+    await click('[data-act=settings]');
+    assert.equal(await ev("!!document.querySelector('[data-act=syncNow]')"), false);
   });
 });

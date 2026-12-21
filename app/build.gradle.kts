@@ -20,8 +20,8 @@ android {
         applicationId = "com.daycare.tracker"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     signingConfigs {
@@ -49,6 +49,7 @@ android {
 
 dependencies {
     implementation("androidx.webkit:webkit:1.18.0") // WebViewAssetLoader and the WebMessageListener
+    testImplementation("junit:junit:4.13.2") // JVM tests for the sync transport (framing, pinned mutual TLS)
 }
 
 // Logic and UI tests live in tests/ and run with plain Node (no npm packages).

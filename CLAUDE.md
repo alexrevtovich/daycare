@@ -5,15 +5,16 @@ Build and maintain the offline Android app specified in `plan/README.md`. Work f
 ## Architecture
 
 - Vanilla HTML, CSS and JavaScript in a minimal Kotlin WebView host. No frameworks, bundlers or npm packages. Gradle wrapper builds the APK.
-- Source files: `index.html`, `style.css`, `app.js` (UI, storage), `calculator.js` (pure logic: calculation, ledger and snapshot validation), `MainActivity.kt`. Add another file only with a practical reason.
+- Source files: `index.html`, `style.css`, `app.js` (UI, storage, sync glue), `calculator.js` (pure logic: calculation, ledger and snapshot validation, content hash input), `sync.js` (pure Wi-Fi sync protocol over an abstract channel), `MainActivity.kt`, `WifiSync.kt` (NSD discovery, pinned mutual TLS, pairing trust; relays frames, never touches the ledger). Add another file only with a practical reason.
 - One versioned JSON ledger in localStorage under a stable key and a stable HTTPS asset origin. Validate before writing, write once inside try/catch, update the UI only after success. Never overwrite unreadable data automatically.
 - Keep `calculator.js` independent of the DOM, Android and storage. One calculation serves both tabs. Use cents and civil dates. Never store computed balances or paid flags.
-- WebView security: serve bundled assets only through WebViewAssetLoader, no file/content access, block external navigation, no general JavaScript bridge, no INTERNET permission, no cloud backup.
+- WebView security: serve bundled assets only through WebViewAssetLoader, no file/content access, block external navigation, no general JavaScript bridge, `blockNetworkLoads`, CSP `default-src 'self'`, no cloud backup. INTERNET is declared only because Android requires it for local-network sockets: only `WifiSync.kt` opens sockets, only to the paired phone on the local network (pinned TLS). No cloud, telemetry, cleartext HTTP or other permissions beyond ACCESS_NETWORK_STATE.
+- Wi-Fi sync (spec `plan/WIFI_SYNC_PLAN.md`, design in `README.md`): ledger record v2 carries `sync {ledgerId, revision}`. `commit()` raises the revision exactly once per real shared-data change; role, trust, keys, device name and last-sync time are device-local (Kotlin prefs/Keystore) and never in snapshots. Data moves only editing phone → read-only phone, and only when the read-only phone pulls; a read-only phone replaces its data only after its person confirms (unless it is simply an older copy). Settings has no file export/restore buttons; file import/export survives only on the unreadable-data screen. Never merge, never last-write-wins, never trust a clock.
 - Keep signing keys, credentials, family data and real backups outside the repo and prompts.
 
 ## Context7 | development only
 
-`.mcp.json` configures Context7. Use it only for unfamiliar APIs or version doubts, with public API names only (never source, notes or financial data). If it is unavailable, use official docs and carry on. The APK stays fully offline.
+`.mcp.json` configures Context7. Use it only for unfamiliar APIs or version doubts, with public API names only (never source, notes or financial data). If it is unavailable, use official docs and carry on. The APK has no internet features; its only network use is Wi-Fi sync between the two phones.
 
 ## JET | just enough thinking
 
@@ -35,5 +36,5 @@ Codex on Windows cannot run file-reading commands, so review through stdin. Neve
 
 ## Release and report
 
-- Full checks: `node --test tests/*.test.mjs`, then `.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease`. Release signing is configured outside the repo (see `README.md`). Application ID and signing key must stay stable.
+- Full checks: `node --test tests/*.test.mjs` (includes `sync.test.mjs`), then `.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease`. Release signing is configured outside the repo (see `README.md`). Application ID and signing key must stay stable.
 - Final report in at most four short lines: changes, checks actually run, completed reviews out of five, blockers or APK location. Never claim device checks without evidence.

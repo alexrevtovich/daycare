@@ -4,7 +4,7 @@ One child, one provider, USD 47.00 per billable day. Manual cash entries only. T
 
 ## 1. Setup
 
-- First launch asks for the first day to track (default today, explicit confirm) and an optional opening credit. Offer restore from file instead.
+- First launch asks for the first day to track (default today, explicit confirm) and an optional opening credit. (The restore-from-file shortcut was removed when Wi-Fi sync arrived: a new phone sets up, becomes read-only and syncs.)
 - Monday to Friday are billable; weekends are off. Closures and absences cost zero. A one-day override allows weekend care.
 - Opening credit is separate from cash history. For existing debt, start at the earliest unpaid date and enter any partial credit as opening credit.
 - Balance can correct the start date and opening credit after a preview of coverage and debt before and after. Payments and exceptions are kept; exceptions before the start are ignored.
@@ -45,8 +45,8 @@ Pure functions with explicit today, start, opening cents, payment cents and per-
 Files in `app/src/main/assets/`: `index.html`, `style.css`, `app.js`, `calculator.js`. Loaded from `https://appassets.androidplatform.net/assets/index.html` with WebViewAssetLoader. One localStorage record `daycare.ledger`: `version`, `readOnly`, `updatedAt`, `settings {start, openingCents, zone}`, `payments [{id, date, cents, note, createdAt}]`, `overrides {date: {status, note}}` (status default/skipped/closed/billable; a default without a note is dropped). No computed values are stored.
 
 - Validate on load; on corruption or an unknown version keep the original, offer raw export and explicit restore, never reset. Save by building a candidate, validating, and one `setItem` in try/catch; on failure keep the previous data and the open form. Refuse to overwrite storage that changed since it was loaded.
-- Keep key, origin and application ID stable across releases. Uninstalling or clearing app data erases the ledger, so the app encourages backups after payments and before updates.
-- Two independent phones do not sync. One phone edits. Balance can export a versioned JSON snapshot (settings, payments, IDs, notes, overrides, export time; warn that it is readable and private) and restore one through the Android file picker, using a narrow WebKit message listener limited to the app origin and main frame. Browsers use download and a file input.
+- Keep key, origin and application ID stable across releases. Uninstalling or clearing app data erases the ledger; the other phone's synchronized copy is the backup.
+- Manual Wi-Fi sync between the two phones (and its record v2 / snapshot v2 changes) is specified in [WIFI_SYNC_PLAN.md](WIFI_SYNC_PLAN.md) and documented in the top-level README. There is no cloud sync. One phone edits. Balance can export a versioned JSON snapshot (settings, payments, IDs, notes, overrides, export time; warn that it is readable and private) and restore one through the Android file picker, using a narrow WebKit message listener limited to the app origin and main frame. Browsers use download and a file input.
 - Restore validates schema, amounts, dates, unique IDs and days, totals and future-dated payments, previews current vs incoming counts and totals, warns on an older snapshot, offers to export current data first, and needs explicit confirmation. It replaces everything in one write (never merges), makes the receiving phone read-only (a local role, not exported), and leaves the old ledger intact on any failure. Re-importing cannot duplicate payments. To switch writers, restore the latest copy, disable editing on the old writer, then enable it on the new one.
 
 ## 6. Build and release checks

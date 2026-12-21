@@ -22,13 +22,15 @@ import java.io.ByteArrayOutputStream
 import kotlin.concurrent.thread
 
 /**
- * Hosts the offline web app from bundled assets. The only native feature is a narrow message
- * listener (export/import through the system file picker); there is no general JavaScript bridge.
+ * Hosts the web app from bundled assets. The only native features are a narrow message listener (export/import through
+ * the system file picker, and the Wi-Fi sync relay in [WifiSync]); there is no general JavaScript bridge. The page itself
+ * has no network access: only WifiSync opens sockets, and only to a trusted phone on the local network.
  */
 class MainActivity : Activity() {
     private lateinit var web: WebView
     private var reply: JavaScriptReplyProxy? = null
     private var pendingExport: String? = null
+    private lateinit var sync: WifiSync
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,6 +54,7 @@ class MainActivity : Activity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
                 !request.url.toString().startsWith("$ORIGIN/") // block external navigation
         }
+        sync = WifiSync(applicationContext) { o -> runOnUiThread { reply?.postMessage(o.toString()) } }
         val transfer = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
         if (transfer) {
             WebViewCompat.addWebMessageListener(web, "AndroidHost", setOf(ORIGIN)) { _, message, sourceOrigin, isMainFrame, proxy ->
@@ -79,10 +82,12 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         web.onResume()
+        sync.start()
         web.evaluateJavascript("window.dispatchEvent(new Event('app-resume'))", null) // re-check today's date
     }
 
     override fun onPause() {
+        sync.stop() // discovery, listening and transfers run only in the foreground
         web.onPause()
         super.onPause()
     }
@@ -108,6 +113,7 @@ class MainActivity : Activity() {
             }
             "import" -> startActivityForResult(
                 Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), IMPORT)
+            else -> sync.handle(m)
         }
     }
 
