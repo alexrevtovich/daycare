@@ -416,16 +416,46 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     assert.match(await text(), /blocking local storage/);
   });
 
-  await t.test('Android host: file export and import remain only on the unreadable-data screen', async () => {
+  await t.test('Settings has Backup: export and import work without synchronization, ask first and keep a recovery copy', async () => {
     await setup('', '#android');
+    await ev("localStorage.removeItem('daycare.recovery')");
     await click('[data-tab=balance]');
     await click('[data-act=settings]');
-    assert.equal(await ev("!!document.querySelector('[data-act=export], [data-act=restore], [data-act=doExport]')"), false, 'no file buttons in Settings');
+    const emitHost = (o) => ev('AndroidHost.onmessage({ data: ' + JSON.stringify(JSON.stringify(o)) + ' })');
+    assert.equal(await ev("!!document.querySelector('[data-act=doExport]') && !!document.querySelector('[data-act=restore]')"), true, 'Export and Import are in Settings');
+    await emitHost({ type: 'net', name: 'Alexey', model: 'Galaxy S26', wifi: false, trusted: null, peers: [], last: null, pairState: 'UNPAIRED', diag: { lines: [] } }); // Wi-Fi sync is not working
+    const before = await stored();
+    await click('[data-act=doExport]');
+    const ex = (await ev('window.__host')).filter((m) => m.action === 'export').at(-1);
+    assert.match(ex.name, /^daycare-2026-12-21\.daycare\.json$/);
+    const exported = JSON.parse(ex.text);
+    assert.equal(exported.format, 'daycare-ledger'); assert.equal('readOnly' in exported, false, 'the role is never exported');
+    assert.equal(await stored(), before, 'exporting changes nothing');
+    // import: invalid file refused, valid file needs confirmation, a recovery copy is kept
+    await click('[data-act=restore]');
+    assert.equal((await ev('window.__host')).at(-1).action, 'import');
+    await emitHost({ type: 'imported', text: '{"x":1}' });
+    assert.match(await dlgText(), /Cannot restore/); assert.equal(await stored(), before);
+    await click('[data-act=closeDlg]');
+    const other = JSON.parse(ex.text); other.payments = [{ id: 'imp1', date: '2026-12-21', cents: 9400, note: '', createdAt: '2026-12-21T15:00:00.000Z' }];
+    other.totals = { payments: 1, paymentCents: 9400, overrides: other.overrides.length };
+    await emitHost({ type: 'imported', text: JSON.stringify(other) });
+    assert.match(await dlgText(), /Replace ledger\?[\s\S]*recovery copy/);
+    await clickText('Cancel');
+    assert.equal(await stored(), before, 'declining changes nothing'); assert.equal(await ev("localStorage.getItem('daycare.recovery')"), null);
+    await emitHost({ type: 'imported', text: JSON.stringify(other) });
+    await click('[data-act=confirmImport]');
+    assert.equal(await ev("localStorage.getItem('daycare.recovery')"), before, 'the replaced record is kept');
+    const after = JSON.parse(await stored());
+    assert.deepEqual(after.payments.map((p) => p.id), ['imp1']); assert.equal(after.readOnly, true);
+    await fresh('#android');
+    await setup('', '#android');
+    await click('[data-tab=balance]');
     const snap = await snapshotText();
     await ev("localStorage.setItem('daycare.ledger', '{broken')");
     await load('#android');
     await click('[data-act=doExport]');
-    const msgs = (await ev('window.__host')).filter((m) => m.action !== 'net');
+    const msgs = (await ev('window.__host')).filter((m) => !['net', 'role', 'log'].includes(m.action));
     assert.equal(msgs.length, 1);
     assert.equal(msgs[0].action, 'export');
     assert.equal(msgs[0].text, '{broken');
@@ -486,6 +516,7 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     assert.equal(await ev("!!document.querySelector('[data-act=editSetup]')"), false);
     assert.equal(await ev("[...document.querySelectorAll('#pane-settings button:not(.syncbtn)')].filter((b) => b.disabled).length"), 0, 'read-only does not disable Settings controls');
     assert.equal(await ev("!!document.querySelector('[data-act=renameDev]') && !document.querySelector('[data-act=renameDev]').disabled"), true);
+    assert.doesNotMatch(await text(), /Billing schedule|Time zone/, 'Settings no longer lists the billing schedule or time zone');
     assert.equal(await ev("document.querySelector('.ro-tag').textContent.trim()"), 'Read-only');
     assert.doesNotMatch(await text(), /Read-only copy|Snapshot from|Two phones|This phone: |Disable editing|Enable editing on this phone\./);
     await shot('12-switch-off');
@@ -535,7 +566,7 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
   await t.test('Wi-Fi sync screens and flows through the host message protocol', async () => {
     await setup('', '#android');
     await ev('(() => { const real = window.setInterval; window.setInterval = (fn, ms) => (ms === 6000 ? (window.__tick = fn, 99999) : real(fn, ms)); })()'); // the probe timer is fired by hand
-    const tick = () => ev('window.__tick()');
+    const tick = () => ev('void window.__tick()'); // do not wait for the probe: it waits for the test to answer its connection
     const sent = () => ev('window.__host');
     const emit = (o) => ev('AndroidHost.onmessage({ data: ' + JSON.stringify(JSON.stringify(o)) + ' })');
     const until = async (fn, what) => { for (let i = 0; i < 80; i++) { const v = await fn(); if (v) return v; await sleep(40); } throw new Error('waiting for ' + what + '\n' + await text()); };
@@ -580,20 +611,44 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     assert.doesNotMatch(await text(), /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/, 'no IP addresses on screen');
     await shot('07-sync-unpaired');
 
-    // pairing: both people approve the same code
+    // pairing: the dialogue and the trust live in Kotlin; the page connects, shows the code and relays the person's decision
     await click('[data-act=pairPeer]');
     const pc = await connectMsg('pair');
     assert.equal(pc.key, 'k1');
-    await emit({ type: 'open', sid: pc.sid, sas: '0123456789abcdef0123' });
-    await frameOf(pc.sid, 'pair');
-    await frame(pc.sid, { t: 'pair', proto: 1, name: 'Elissa' });
+    await emit({ type: 'open', sid: pc.sid });
+    assert.equal(await ev("document.querySelector('[data-act=pairPeer]').disabled"), false, 'the button is free again once the connection is open');
+    assert.equal((await sent()).filter((m) => m.action === 'send').length, 0, 'the page sends no pairing frames itself');
+    // both phones chose "Main phone": the code cannot be approved until one of them is the Second phone
+    await emit({ type: 'pair', sid: pc.sid, phase: 'confirm', name: 'Elissa', role: 'admin', sas: '0123456789abcdef0123' });
     await until(async () => /0123 4567 89ab cdef 0123/.test(await dlgText()), 'pairing code');
-    await click('[data-act=askYes]');
-    await frameOf(pc.sid, 'pairok');
-    assert.equal((await sent()).some((m) => m.action === 'trust'), false, 'not trusted before the other person approves');
-    await frame(pc.sid, { t: 'pairok' });
-    const tr = await until(async () => (await sent()).find((m) => m.action === 'trust'), 'trust');
-    assert.deepEqual([tr.sid, tr.name], [pc.sid, 'Elissa']);
+    assert.match(await dlgText(), /Main phone[\s\S]*Second phone/);
+    assert.equal(await ev("document.querySelector('[data-act=pairYes]').disabled"), true, 'no role chosen while both are Main');
+    assert.equal(await ev("document.querySelectorAll('input[name=prole]:checked').length"), 0);
+    await click('input[name=prole][value=admin]');
+    assert.match(await dlgText(), /also the Main phone/); assert.equal(await ev("document.querySelector('[data-act=pairYes]').disabled"), true);
+    await click('[data-act=pairNo]');
+    assert.deepEqual((await sent()).filter((m) => m.action === 'approve').map((m) => m.ok), [false]);
+    assert.equal(await dlgText(), '');
+    // dismissing the dialog with Back declines too
+    await emit({ type: 'pair', sid: pc.sid, phase: 'confirm', name: 'Elissa', role: 'viewer', sas: '0123456789abcdef0123' });
+    await until(async () => /Pair with Elissa/.test(await dlgText()), 'code again');
+    await ev('window.daycareBack()');
+    await until(async () => (await sent()).filter((m) => m.action === 'approve').length === 2, 'declined by Back');
+    assert.deepEqual((await sent()).filter((m) => m.action === 'approve').map((m) => m.ok), [false, false]);
+    // the other phone is the Second phone: this one stays Main, then both people approve
+    await emit({ type: 'pair', sid: pc.sid, phase: 'confirm', name: 'Elissa', role: 'viewer', sas: '0123456789abcdef0123' });
+    await until(async () => /Pair with Elissa/.test(await dlgText()), 'code again');
+    assert.equal(await ev("document.querySelector('input[name=prole]:checked').value"), 'admin', 'this phone keeps its role unless the person changes it');
+    assert.equal(await ev("document.querySelector('[data-act=pairYes]').disabled"), false);
+    await click('[data-act=pairYes]');
+    const ap = (await sent()).filter((m) => m.action === 'approve').at(-1);
+    assert.deepEqual([ap.sid, ap.ok, ap.role], [pc.sid, true, 'admin']);
+    assert.match(await dlgText(), /Waiting for Elissa/);
+    assert.equal(await ev("JSON.parse(localStorage.getItem('daycare.ledger')).readOnly"), false, 'this phone is still the editing phone');
+    await emit({ type: 'pair', sid: pc.sid, phase: 'paired', name: 'Elissa', role: 'viewer' });
+    await until(async () => (await dlgText()) === '', 'dialog closes when paired');
+    assert.ok((await sent()).filter((m) => m.action === 'role').length >= 1, 'the role is announced to Kotlin');
+    assert.equal((await sent()).some((m) => m.action === 'trust'), false, 'the page has no way to grant trust');
 
     // trusted peer: probed before Synchronize is enabled
     const trusted = { ...base, trusted: { name: 'Elissa', model: '' }, peers: [{ key: 'k1', name: 'Elissa', model: 'Galaxy S23', trusted: true }] };
@@ -605,9 +660,10 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     await frame(probe.sid, { t: 'pong', proto: 1, schema: 2, role: 'admin', name: 'Elissa', model: 'Galaxy S23' });
     const peerMsg = await until(async () => (await sent()).find((m) => m.action === 'peer'), 'peer info remembered');
     assert.deepEqual([peerMsg.name, peerMsg.model], ['Elissa', 'Galaxy S23']);
-    await until(async () => /Roles|One phone must be/.test(await text()), 'role conflict');
+    await until(async () => /Both phones have editing enabled\. Turn off editing on the phone that should receive updates\./.test(await text()), 'role conflict');
     assert.equal(await syncDisabled(), true, 'two editing phones cannot synchronize');
     await emit({ ...trusted, peers: [{ key: 'k2', name: 'Elissa', trusted: true }] });
+    await tick(); // the periodic ping re-checks the phone
     const probe2 = await connectMsg('trusted', 1);
     await emit({ type: 'open', sid: probe2.sid });
     await frameOf(probe2.sid, 'ping');
@@ -615,6 +671,7 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     await until(async () => /Update DayCare on this phone/.test(await text()), 'update needed');
     assert.equal(await syncDisabled(), true);
     await emit({ ...trusted, peers: [{ key: 'k3', name: 'Elissa', trusted: true }] });
+    await tick(); // the periodic ping re-checks the phone
     const probe3 = await connectMsg('trusted', 2);
     await emit({ type: 'open', sid: probe3.sid });
     await frameOf(probe3.sid, 'ping');
@@ -624,33 +681,34 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     assert.deepEqual(c.on, [true, true]); assert.equal(c.model[1], 'Galaxy S23');
     await shot('08-sync-available');
 
-    // editing phone: Synchronize nudges, the other phone pulls, the final acknowledgement completes it
+    // editing phone: Synchronize opens ONE connection: it introduces itself, the read-only phone pulls over it, the final acknowledgement completes it
     await click('[data-act=syncNow]');
     assert.match(await text(), /Synchronizing\.\.\./); assert.equal(await syncDisabled(), true);
     assert.equal(await ev("!!document.querySelector('.syncbtn .spin')"), true, 'a loading indicator while synchronizing');
     const nc = await connectMsg('trusted', 3);
     await emit({ type: 'open', sid: nc.sid });
-    await frameOf(nc.sid, 'nudge');
-    await frame(nc.sid, { t: 'nudged' });
+    const intro = await frameOf(nc.sid, 'intro');
+    assert.equal(intro.role, 'admin');
     const led = JSON.parse(await stored()).sync;
-    await emit({ type: 'incoming', sid: 'i1', trusted: true });
-    await frame('i1', { t: 'hello', proto: 1, schema: 2, role: 'viewer', name: 'Elissa S23', ledgerId: null, revision: 0, hash: null });
-    const offer = await frameOf('i1', 'offer');
+    await frame(nc.sid, { t: 'hello', proto: 1, schema: 2, role: 'viewer', name: 'Elissa S23', ledgerId: null, revision: 0, hash: null });
+    const offer = await frameOf(nc.sid, 'offer');
     assert.equal(offer.relation, 'adopt'); assert.equal(offer.ledgerId, led.ledgerId); assert.equal(offer.revision, led.revision); assert.equal(offer.role, 'admin');
-    await frame('i1', { t: 'get' });
-    const snap = await frameOf('i1', 'snapshot');
+    await frame(nc.sid, { t: 'get' });
+    const snap = await frameOf(nc.sid, 'snapshot');
     assert.equal(JSON.parse(snap.text).sync.ledgerId, led.ledgerId);
     assert.equal(snap.hash, offer.hash);
     assert.match(await text(), /Synchronizing\.\.\./, 'not successful until the acknowledgement');
-    await frame('i1', { t: 'ack', ok: true, revision: snap.revision, hash: snap.hash });
+    await frame(nc.sid, { t: 'ack', ok: true, revision: snap.revision, hash: snap.hash });
     await until(async () => /Synchronization successful/.test(await text()), 'success');
     assert.ok((await sent()).some((m) => m.action === 'synced'));
+    assert.equal((await sent()).filter((m) => m.action === 'connect' && m.target === 'trusted').length, 4, 'three status pings and one sync connection: no second connection');
     assert.equal(JSON.parse(await stored()).sync.revision, led.revision, 'serving never changes the revision');
     await shot('09-sync-success');
 
     // read-only phone: pull a newer revision of its own ledger
     await click('[data-act=toggleWriter]');
     await emit({ ...trusted, peers: [{ key: 'k4', name: 'Elissa', trusted: true }] });
+    await tick(); // the periodic ping re-checks the phone
     const probe4 = await connectMsg('trusted', 4);
     await emit({ type: 'open', sid: probe4.sid });
     await frameOf(probe4.sid, 'ping');
@@ -695,28 +753,48 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     assert.equal(rec.settings.start, '2026-12-21');
     assert.ok(await ev("localStorage.getItem('daycare.recovery') !== null"), 'recovery copy kept');
     assert.ok((await frameOf(sid2, 'ack')).ok);
-    assert.doesNotMatch(await text(), /Export snapshot|Restore from file|Export previous data/, 'file buttons are gone from Settings');
+    assert.equal(await ev("!!document.querySelector('[data-act=doExport]')"), true, 'the Backup buttons remain in Settings');
 
-    // the second phone closes its app: it returns to an outline but is still remembered
-    await emit({ ...trusted, trusted: { name: 'Elissa', model: 'Galaxy S23' }, peers: [] }); // Kotlin has remembered the last model it was told
-    c = await cols();
-    assert.deepEqual(c.on, [true, false]); assert.equal(c.off[1], 'Offline'); assert.deepEqual([c.model[1], c.pname[1]], ['Galaxy S23', 'Elissa']);
-    await shot('08b-sync-offline'); assert.equal(await syncDisabled(), true);
-    // it returns: probed again, and a phone that stops answering goes offline after repeated failures (periodic probe)
-    await emit({ ...trusted, peers: [{ key: 'k5', name: 'Elissa', trusted: true }] });
-    const probe5 = await connectMsg('trusted', 8);
-    await emit({ type: 'open', sid: probe5.sid });
-    await frameOf(probe5.sid, 'ping');
-    await frame(probe5.sid, { t: 'pong', proto: 1, schema: 2, role: 'admin', name: 'Elissa', model: 'Galaxy S23' });
-    await until(async () => (await cols()).on[1], 'online again');
-    for (let k = 9; k <= 10; k++) {
+    // the second phone closes its app: discovery alone no longer decides; failing pings do, and it is still remembered
+    await emit({ ...trusted, trusted: { name: 'Elissa', model: 'Galaxy S23' }, peers: [] });
+    assert.equal((await cols()).on[1], true, 'a missing advertisement is only a hint');
+    const trustedCount = async () => (await sent()).filter((m) => m.action === 'connect' && m.target === 'trusted').length;
+    const failNextProbe = async (error) => { // the periodic ping starts a new connection, which the test then fails
+      const n0 = await trustedCount();
       await tick();
-      const pm = await connectMsg('trusted', k);
-      await emit({ type: 'openFail', sid: pm.sid, error: 'unavailable' });
-      if (k === 9) assert.equal((await cols()).on[1], true, 'one lost ping does not make the phone offline');
-    }
+      await until(async () => (await trustedCount()) > n0, 'a new status ping');
+      await emit({ type: 'openFail', sid: (await sent()).filter((m) => m.action === 'connect' && m.target === 'trusted').at(-1).sid, error });
+    };
+    await failNextProbe('noPeer');
+    await failNextProbe('noPeer');
     await until(async () => !(await cols()).on[1], 'offline after repeated failed probes');
-    assert.equal(await syncDisabled(), true);
+    c = await cols();
+    assert.equal(c.off[1], 'Offline'); assert.deepEqual([c.model[1], c.pname[1]], ['Galaxy S23', 'Elissa']);
+    assert.match(await text(), /was not found on this Wi-Fi/);
+    await shot('08b-sync-offline'); assert.equal(await syncDisabled(), true);
+    assert.equal(await ev("!!document.querySelector('[data-act=repairConn]')"), false, 'a missing phone is not a pairing problem');
+    // the other phone refuses this phone's certificate: that is said plainly and Repair connection appears
+    await failNextProbe('rejected');
+    await until(async () => /does not recognise this phone/.test(await text()), 'rejection explained');
+    assert.equal(await ev("!!document.querySelector('[data-act=repairConn]')"), true);
+    await click('[data-act=repairConn]');
+    assert.match(await dlgText(), /No records change/);
+    await click('[data-act=askNo]');
+    assert.equal((await sent()).some((m) => m.action === 'forget'), false, 'Cancel changes nothing');
+    const ledgerBefore = await stored();
+    await click('[data-act=repairConn]');
+    await click('[data-act=askYes]');
+    const acts = (await sent()).map((m) => m.action);
+    assert.ok(acts.lastIndexOf('forget') < acts.lastIndexOf('pairwin'), 'repair forgets the pairing, then opens the pairing window');
+    assert.equal(await stored(), ledgerBefore, 'repairing never touches the ledger');
+    await emit({ ...base, trusted: null, pairing: true, peers: [], pairState: 'DISCOVERING' });
+    assert.match(await text(), /Open for 60 seconds/);
+    // approved here but the other phone has not confirmed yet: said so, with a way to cancel
+    await emit({ ...base, trusted: null, pairing: false, peers: [], pairState: 'PAIRING_PENDING', pendingName: 'Elissa' });
+    assert.match(await text(), /Waiting for Elissa to confirm/);
+    await click('[data-act=cancelPairing]');
+    assert.ok((await sent()).some((m) => m.action === 'cancelPair'));
+    await emit({ ...trusted, remote: 'confirmed', pairState: 'PAIRED' });
 
     // forgetting the trusted device
     await click('[data-act=forgetPeer]');
@@ -727,6 +805,76 @@ test('UI scenarios', { skip: !exe && 'no Edge/Chrome installed', timeout: 180000
     await fill('#dev-name', "Elissa's S23");
     await submit('form[data-submit=rename]');
     assert.ok((await sent()).some((m) => m.action === 'rename' && m.name === "Elissa's S23"));
+  });
+
+  await t.test('Settings shows plain diagnostics, explains a blocked local network and names two read-only phones', async () => {
+    await setup('', '#android');
+    await ev('(() => { const real = window.setInterval; window.setInterval = (fn, ms) => (ms === 6000 ? (window.__tick = fn, 99999) : real(fn, ms)); })()');
+    const sent = () => ev('window.__host');
+    const emit = (o) => ev('AndroidHost.onmessage({ data: ' + JSON.stringify(JSON.stringify(o)) + ' })');
+    const until = async (fn, what) => { for (let i = 0; i < 80; i++) { const v = await fn(); if (v) return v; await sleep(40); } throw new Error('waiting for ' + what + '\n' + await text()); };
+    const secret = 'a1b2c3d4e5f60718293a4b5c6d7e8f9001122334455667788';
+    const base = { type: 'net', name: 'Alexey', model: 'Galaxy S26', wifi: true, trusted: null, peers: [], last: null, pairState: 'UNPAIRED', remote: 'none',
+      addr: '192.168.1.20:40111', diag: { registration: 'registered', discovery: 'running', lastError: 'none', sdk: 37, target: 36, lines: ['10:00:01 nsd: registered'] } };
+    await click('[data-tab=balance]'); await click('[data-act=settings]');
+    await emit(base);
+    assert.ok((await sent()).some((m) => m.action === 'role'), 'the host is told this phone\'s role');
+    assert.equal(await ev("document.getElementById('diag').open"), false, 'diagnostics start collapsed');
+    await ev("document.getElementById('diag').open = true");
+    const d = await ev("document.querySelector('pre.diag').textContent");
+    assert.match(d, /Local network permission: Not required \(app targets API 36, Android 37\)/);
+    assert.match(d, /Remote trust: Not applicable/); assert.match(d, /Pairing state: UNPAIRED/);
+    assert.doesNotMatch(d, /\d+\.\d+\.\d+\.\d+|[0-9a-f]{16}/, 'no addresses and no fingerprints in the copied text');
+    assert.doesNotMatch(d, /\$|opening credit|payment/i, 'no ledger data');
+    await emit({ ...base, diag: { ...base.diag, lastError: secret.slice(0, 8) } });
+    assert.equal(await ev("document.getElementById('diag').open"), true, 'an update keeps the section open');
+    // trusted but blocked by Android: the page says so and offers app settings
+    await emit({ ...base, trusted: { name: 'Elissa', model: 'Galaxy S23' }, pairState: 'PAIRED', remote: 'unknown' });
+    const p = await until(async () => (await sent()).filter((m) => m.action === 'connect' && m.target === 'trusted').at(-1), 'a status ping');
+    await emit({ type: 'openFail', sid: p.sid, error: 'denied' });
+    await until(async () => /blocked this app from using the local network/.test(await text()), 'denied explained');
+    await click('[data-act=appSettings]');
+    assert.ok((await sent()).some((m) => m.action === 'appSettings'), 'opens this app\'s Android settings');
+    assert.equal(await ev("!!document.querySelector('[data-act=copyDiag]')"), true);
+    // both phones read-only: said plainly, Synchronize stays off
+    await click('[data-act=toggleWriter]');
+    await emit({ ...base, trusted: { name: 'Elissa', model: 'Galaxy S23' }, pairState: 'PAIRED', peers: [{ key: 'k9', name: 'Elissa', trusted: true }] });
+    await ev('void window.__tick()');
+    const q = await until(async () => (await sent()).filter((m) => m.action === 'connect' && m.target === 'trusted').at(-1).sid !== p.sid && (await sent()).filter((m) => m.action === 'connect' && m.target === 'trusted').at(-1), 'another ping');
+    await emit({ type: 'open', sid: q.sid });
+    await until(async () => (await sent()).find((m) => m.action === 'send' && m.sid === q.sid), 'ping frame');
+    await emit({ type: 'frame', sid: q.sid, frame: { t: 'pong', proto: 1, schema: 2, role: 'viewer', name: 'Elissa', model: 'Galaxy S23' } });
+    await until(async () => /Both phones are read-only\./.test(await text()), 'two viewers');
+    assert.equal(await ev("document.querySelector('[data-act=syncNow]').disabled"), true);
+  });
+
+  await t.test('calendar grays every Saturday and Sunday, and only those', async () => {
+    await setup();
+    await click('[data-tab=calendar]');
+    const r = JSON.parse(await ev("JSON.stringify([...document.querySelectorAll('.day')].map((b) => [new Date(b.dataset.date + 'T12:00:00Z').getUTCDay(), b.classList.contains('wkend')]))"));
+    assert.ok(r.length >= 28);
+    assert.ok(r.every(([d, w]) => w === (d === 0 || d === 6)), 'gray exactly on Saturdays and Sundays');
+    assert.notEqual(await ev("getComputedStyle(document.querySelector('.day.wkend')).backgroundColor"), await ev("getComputedStyle(document.querySelector('.day:not(.wkend):not(.before)')).backgroundColor"), 'visibly different from weekdays');
+    assert.match(await text(), /Gray: weekend, closed/);
+  });
+
+  await t.test('a role chosen while pairing is stored only when the pairing completes', async () => {
+    await setup('', '#android');
+    const sent = () => ev('window.__host');
+    const emit = (o) => ev('AndroidHost.onmessage({ data: ' + JSON.stringify(JSON.stringify(o)) + ' })');
+    const until = async (fn, what) => { for (let i = 0; i < 80; i++) { const v = await fn(); if (v) return v; await sleep(40); } throw new Error('waiting for ' + what); };
+    const ro = async () => ev("JSON.parse(localStorage.getItem('daycare.ledger')).readOnly");
+    await click('[data-tab=balance]'); await click('[data-act=settings]');
+    await emit({ type: 'net', name: 'Alexey', model: 'Galaxy S26', wifi: true, trusted: null, peers: [], last: null });
+    for (const outcome of ['failed', 'paired']) {
+      await emit({ type: 'pair', sid: 's-' + outcome, phase: 'confirm', name: 'Elissa', role: 'admin', sas: '0123456789abcdef0123' });
+      await until(async () => /Pair with Elissa/.test(await dlgText()), 'code');
+      await click('input[name=prole][value=viewer]');
+      await click('[data-act=pairYes]');
+      assert.equal(await ro(), false, 'approving changes nothing yet');
+      if (outcome === 'failed') { await emit({ type: 'pair', sid: 's-failed', phase: 'failed', name: 'Elissa', error: 'CLOSED' }); assert.equal(await ro(), false, 'a failed pairing leaves the role alone'); }
+      else { await emit({ type: 'pair', sid: 's-paired', phase: 'paired', name: 'Elissa', role: 'admin' }); assert.equal(await ro(), true, 'the chosen role applies once paired'); }
+    }
   });
 
   await t.test('sync messages are ignored without the Android host, and pairing requests need Settings', async () => {

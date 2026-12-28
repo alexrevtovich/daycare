@@ -1,3 +1,5 @@
+> **1.2 note:** the pairing and one-connection sync described below were replaced in version 1.2: trust is Kotlin-owned and two-phase, either phone can start a sync, and Settings has Export/Import again. See README.md and WIFI_SYNC_REPORT.md. Kept for history.
+
 # DayCare Ledger — Local Wi-Fi Synchronization Plan
 
 ## 1. Objective

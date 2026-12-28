@@ -94,7 +94,7 @@ class TransportTest {
         val a = identity("a"); val b = identity("b"); val evil = identity("evil")
         val ss = server(evil) { true }
         thread { runCatching { (ss.accept() as SSLSocket).startHandshake() } }
-        try { client(a, b.fp, ss.localPort).startHandshake(); fail("pinned client must reject another certificate") } catch (e: SSLException) { /* expected */ }
+        try { client(a, b.fp, ss.localPort).startHandshake(); fail("pinned client must reject another certificate") } catch (e: SSLException) { assertEquals("a changed certificate is reported as such", "untrusted", Tls.classify(e)) }
         ss.close()
     }
 
@@ -104,7 +104,10 @@ class TransportTest {
         var serverError: Exception? = null
         val t = thread { try { (ss.accept() as SSLSocket).startHandshake() } catch (e: Exception) { serverError = e } }
         val c = client(evil, b.fp, ss.localPort)
-        val clientFailed = try { c.startHandshake(); c.inputStream.read(); false } catch (e: IOException) { true } // TLS 1.3 reports it on first use
+        var cause: Exception? = null
+        val clientFailed = try { c.startHandshake(); c.inputStream.read(); false } catch (e: IOException) { cause = e; true } // TLS 1.3 reports it on first use
+        val kind = Tls.classify(cause!!) // usually "rejected" (the alert); a reset that wins the race is "tls" or "io"; never a pin, timeout or permission error
+        assertTrue("classified as $kind", kind in setOf("rejected", "tls", "io"))
         t.join(5000)
         assertNotNull(serverError)
         assertTrue(clientFailed)

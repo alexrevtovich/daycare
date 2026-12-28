@@ -11,11 +11,16 @@ const fmtStamp = (iso) => new Date(iso).toLocaleString('en-US', { dateStyle: 'me
 
 // S.data is the ledger record exactly as stored; S.raw is the text last read from or written to localStorage.
 const S = { data: null, raw: null, today: null, month: null, tab: 'calendar', settings: false, scroll: {}, res: null, fatal: null,
-  net: null, probe: null, sync: { busy: false, msg: null, waiting: null }, probing: false, probeTimer: 0, probeGen: 0 };
+  net: null, probe: null, sync: { busy: false, serving: false, msg: null }, probing: false, probeTimer: 0, probeGen: 0, pairDlg: null, diagOpen: false };
 const zone = () => (S.data && S.data.settings ? S.data.settings.zone : C.DEFAULT_ZONE);
 const canEdit = () => !S.data.readOnly;
 const dlg = $('#dlg');
 const host = window.AndroidHost; // WebKit message listener injected by the Android wrapper; absent in a browser
+let lastRole = '';
+function announceRole() { // Kotlin only announces the role to the other phone while pairing; it never decides anything from it
+  const r = S.data && S.data.readOnly ? 'viewer' : 'admin';
+  if (host && r !== lastRole) { lastRole = r; host.postMessage(JSON.stringify({ action: 'role', role: r })); }
+}
 
 // ---------- storage helpers: one record, one setItem per save ----------
 function readStore() {
@@ -38,6 +43,7 @@ function persist(next) { // throws on any problem and leaves both storage and S.
   if (C.recordTooLarge(text)) throw new Error('The ledger has grown too large to save and back up.');
   localStorage.setItem(C.KEY, text);
   S.raw = text; S.data = next;
+  announceRole();
 }
 function commit(next) { // every committed change to shared data is exactly one new revision; an unchanged save is not a change
   const cur = S.data, changed = !cur.settings || C.canonical(next) !== C.canonical(cur);
@@ -137,7 +143,7 @@ function calView() {
   for (let n = 1; n <= dim; n++) {
     const iso = `${S.month}-${String(n).padStart(2, '0')}`, st = dayStatus(iso, ov), o = S.data.overrides[iso], note = !!(o && o.note);
     const label = `${fmtLong(iso)}, ${st.text}${iso === S.today ? ', today' : ''}${note ? ', has note' : ', no note'}`;
-    cells += `<button class="day ${st.key}${iso === S.today ? ' today' : ''}" data-act="day" data-date="${iso}" aria-label="${esc(label)}" ${st.key === 'before' ? 'disabled' : ''}>
+    cells += `<button class="day ${st.key}${(C.toDay(iso) + 3) % 7 > 4 ? ' wkend' : ''}${iso === S.today ? ' today' : ''}" data-act="day" data-date="${iso}" aria-label="${esc(label)}" ${st.key === 'before' ? 'disabled' : ''}>
       <span>${n}</span><span class="sym" aria-hidden="true">${st.sym}${note ? '✎' : ''}</span></button>`;
   }
   const dows = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => `<div class="dow">${d}</div>`).join('');
@@ -149,7 +155,7 @@ function calView() {
       <button data-act="todayBtn">Today</button>
     </div>
     <div class="grid" role="group" aria-label="Month calendar">${dows}${cells}</div>
-    <ul class="legend"><li>✓ paid</li><li>! due</li><li>– skipped or closed</li><li>✎ note</li><li>Shaded: weekend off</li><li>Outline: today</li></ul>`;
+    <ul class="legend"><li>✓ paid</li><li>! due</li><li>– skipped or closed</li><li>✎ note</li><li>Gray: weekend, closed</li><li>Outline: today</li></ul>`;
 }
 function shiftMonth(delta) {
   const [y, m] = S.month.split('-').map(Number), t = y * 12 + (m - 1) + delta;
@@ -205,12 +211,11 @@ function settingsView() {
       <dt>Tracking start date</dt><dd>${esc(fmtShort(s.start))}</dd>
       <dt>Opening credit</dt><dd>${money(s.openingCents)}</dd>
       <dt>Daily rate</dt><dd>${money(C.RATE)}</dd>
-      <dt>Billing schedule</dt><dd>Weekdays only; closures and absences cost zero</dd>
-      <dt>Time zone</dt><dd>${esc(s.zone)}</dd>
     </dl>
     ${rw ? '<button data-act="editSetup">Correct setup</button>' : ''}
     ${syncView()}
-    <p><small>Daycare 1.1 · data stays on your two phones.</small></p>`;
+    ${backupView()}
+    <p><small>Daycare 1.2 · data stays on your two phones.</small></p>`;
 }
 
 // ---------- payments ----------
@@ -366,21 +371,25 @@ function importPreview(r) {
     ${older ? '<p class="err" role="alert">This snapshot is older than the latest change on this phone. Importing will discard newer entries.</p>' : ''}
     ${S.fatal ? '<p class="err" role="alert">The data currently on this phone is unreadable. Export it first if you may need it.</p>' : ''}
     ${compareTable(cur, r.ledger, 'Snapshot')}
-    <p>Everything on this phone is <b>replaced</b>, never merged. This phone becomes read-only afterward.</p>
+    <p>Everything on this phone is <b>replaced</b>, never merged. A recovery copy of the current data is kept. This phone becomes read-only afterward.</p>
     <p class="err" role="alert"></p>
     <div class="btns">${cur || (S.fatal && S.fatal.raw !== null) ? '<button data-act="exportFirst">Export current data first</button>' : ''}
       <button data-act="closeDlg">Cancel</button><button class="danger" data-act="confirmImport">Replace ledger</button></div>`);
 }
 function confirmImport() {
   if (!pending) return;
+  let prev = null;
   try {
     const sync = C.restoredSync(S.data.sync, pending.ledger.sync, canEdit() && !!S.data.settings); // an editing phone never rolls its ledger back
+    prev = localStorage.getItem(RECOVERY);
+    if (S.raw !== null) localStorage.setItem(RECOVERY, S.raw); // the data being replaced stays recoverable
     persist({ ...pending.ledger, sync }); // same single-write path; readOnly is set locally, never imported
     S.fatal = null; S.tab = 'balance'; setSettings(false);
     S.today = C.todayIn(zone(), new Date()); S.month = S.today.slice(0, 7); // the new ledger may use another time zone
     pending = null;
     closeDlg(); render(); toast('Ledger replaced. This phone is read-only.');
   } catch (e) {
+    try { if (prev === null) localStorage.removeItem(RECOVERY); else localStorage.setItem(RECOVERY, prev); } catch (x) { /* storage is failing entirely */ }
     dlg.querySelector('.err').textContent = 'Could not restore, old data kept: ' + e.message;
   }
 }
@@ -394,16 +403,30 @@ function toggleWriter() { // turning editing off is immediate; turning it on ask
     <div class="btns"><button data-act="closeDlg">Cancel</button><button class="primary" data-act="enableWriter">Enable</button></div>`);
 }
 
-// ---------- Wi-Fi synchronization: sync.js holds the protocol, WifiSync.kt the discovery, TLS and trust ----------
-const RECOVERY = 'daycare.recovery'; // the read-only phone's previous record, kept when a sync replaces its data
+// ---------- Wi-Fi synchronization: sync.js holds the protocol; WifiSync.kt holds discovery, TLS, trust and the pairing dialogue ----------
+const RECOVERY = 'daycare.recovery'; // the previous record, kept whenever a sync or an import replaces this phone's data
 const ERR = {
-  timeout: 'The other phone did not respond. Try again.', closed: 'The connection was interrupted. Try again.', unavailable: 'Could not reach the other phone.',
-  untrusted: 'The other phone does not trust this phone. Forget it on both phones and pair again.',
-  pairRefused: 'The other phone refused pairing. Open Settings there; if it is paired with another phone, forget that first.',
+  timeout: 'The other phone did not respond. Try again.', closed: 'The connection was interrupted. Try again.',
+  unavailable: 'Could not reach the other phone.', unreachable: 'Could not reach the other phone. Both phones need the same Wi-Fi and the app open.',
+  noPeer: 'The other phone was not found on this Wi-Fi. Open the app on both phones.', noWifi: 'Wi-Fi is not connected.',
+  untrusted: 'The other phone\'s identity changed. Use Repair connection.',
+  rejected: 'The other phone does not recognise this phone. Use Repair connection.',
+  notPaired: 'The other phone has not approved this pairing. Use Repair connection.',
+  repair: 'The other phone is pairing again. Compare the code on both phones.',
+  tls: 'The secure connection failed. See Connection diagnostics.', io: 'The connection failed. See Connection diagnostics.',
+  denied: 'Android blocked this app from using the local network. Open app settings and allow it.',
+  pairRefused: 'The other phone is not open for pairing. Press Pair device on both phones.',
   peerNewer: 'Update DayCare on this phone to synchronize.', peerOlder: 'Update DayCare on the other phone to synchronize.',
-  roles: 'One phone must be the editing phone and the other read-only.', busy: 'The other phone is busy. Try again.',
+  roles: 'One phone must be the editing phone and the other read-only.',
+  bothAdmin: 'Both phones have editing enabled. Turn off editing on the phone that should receive updates.',
+  bothViewer: 'Both phones are read-only. Turn on editing on the phone that manages the records.',
+  busy: 'The other phone is busy. Try again.',
   invalid: 'The other phone sent data that failed validation. Nothing was changed.', storage: 'Could not save the update. Existing data is unchanged.',
   stale: 'Data changed during synchronization. Try again.', declined: 'Cancelled.', unready: 'The editing phone has no data to share yet.',
+  // pairing outcomes reported by the Android side
+  CLOSED: 'The connection was interrupted before pairing finished. Try again.', STORAGE: 'This phone could not save the pairing. Nothing was changed.',
+  DECLINED_REMOTE: 'The other phone declined the pairing.', PROTOCOL: 'The other phone sent something unexpected. Try again.',
+  PEER_NEWER: 'Update DayCare on this phone to pair.', PEER_OLDER: 'Update DayCare on the other phone to pair.', NOT_PENDING: 'The other phone has not approved this pairing. Use Repair connection.',
 };
 const REPLACE_WHY = {
   adopt: 'This phone joins the editing phone\'s ledger.',
@@ -413,6 +436,8 @@ const REPLACE_WHY = {
 };
 const errText = (code) => ERR[code] || 'Synchronization failed. Try again.';
 const post = (o) => host.postMessage(JSON.stringify(o));
+const diagLog = (msg) => { if (net) post({ action: 'log', msg }); };
+const roleName = (r) => (r === 'admin' ? 'Main phone' : r === 'viewer' ? 'Second phone' : '');
 const chans = new Map(), opening = new Map();
 let connSeq = 0;
 const PROBE_MS = 6000; // while Settings is open, one small authenticated ping to the paired phone this often
@@ -428,12 +453,12 @@ function openChannel(sid) {
   chans.set(sid, ch);
   return ch;
 }
-function connect(spec) { // resolves once Kotlin has authenticated the peer: { ch, m }
+function connect(spec) { // resolves once Kotlin has authenticated the peer: { ch, m }; a pairing has no channel, its dialogue runs in Kotlin
   const sid = 'c' + (++connSeq);
   return new Promise((res, rej) => {
     const timer = setTimeout(() => { opening.delete(sid); post({ action: 'close', sid }); rej(new Y.SyncError('unavailable')); }, 15000);
     opening.set(sid, {
-      res: (m) => { clearTimeout(timer); res({ ch: openChannel(sid), m }); },
+      res: (m) => { clearTimeout(timer); res(spec.target === 'pair' ? { m } : { ch: openChannel(sid), m }); },
       rej: (code) => { clearTimeout(timer); rej(new Y.SyncError(code)); },
     });
     post({ action: 'connect', sid, ...spec });
@@ -442,7 +467,7 @@ function connect(spec) { // resolves once Kotlin has authenticated the peer: { c
 function netEvent(m) {
   if (!net || typeof m.type !== 'string') return;
   const sid = typeof m.sid === 'string' ? m.sid : '';
-  if (m.type === 'net') { S.net = m; if (S.settings) { probeTrusted(true); render(); } }
+  if (m.type === 'net') { if (S.net && S.net.pairState !== m.pairState && S.sync.msg && !S.sync.msg.err) S.sync.msg = null; S.net = m; if (S.settings) { probeTrusted(true); render(); } }
   else if (m.type === 'open' || m.type === 'openFail') {
     const o = opening.get(sid);
     opening.delete(sid);
@@ -450,18 +475,19 @@ function netEvent(m) {
     else if (m.type === 'open') post({ action: 'close', sid }); // nobody is waiting for it any more
   } else if (m.type === 'incoming') incoming(m);
   else if (m.type === 'frame') { const ch = chans.get(sid); if (ch) ch.push(m.frame); }
-  else if (m.type === 'closed') { const ch = chans.get(sid); chans.delete(sid); if (ch) ch.end('closed'); }
+  else if (m.type === 'closed') { const ch = chans.get(sid); chans.delete(sid); if (ch) ch.end(/^[A-Za-z]{1,20}$/.test(m.reason) ? m.reason : 'closed'); }
+  else if (m.type === 'pair') pairEvent(m);
 }
 function setSettings(on) {
   S.settings = on;
   clearInterval(S.probeTimer); S.probeTimer = 0; S.probeGen++; S.probing = false; // a ping still in flight belongs to the earlier visit and is dropped
-  if (on) { S.scroll['pane-settings'] = 0; S.probe = null; S.probeTimer = setInterval(() => probeTrusted(), PROBE_MS); }
+  if (on) { S.scroll['pane-settings'] = 0; S.probe = null; S.probeTimer = setInterval(() => probeTrusted(), PROBE_MS); } else endPairDlg();
   if (net) post({ action: 'net', ui: on }); // discovery and pairing run only while Settings is on screen
   render();
   if (on) probeTrusted();
 }
 
-// A dialog that answers a promise: pairing and replace confirmations.
+// A dialog that answers a promise: replace and forget confirmations.
 let asking = null;
 function ask(html, ms, onEnd) { // onEnd(cancel) lets the caller cancel this dialog, and only this one
   if (dlg.open) return Promise.resolve(false); // never replace a dialog the person is using
@@ -477,13 +503,17 @@ function answer(v) {
   if (!a) return;
   asking = null; clearTimeout(a.timer); a.res(v); closeDlg();
 }
-dlg.addEventListener('close', () => { if (asking) answer(false); });
+dlg.addEventListener('close', () => {
+  if (dlg.open) return; // a late event from the dialog just closed must not end the one just opened
+  if (asking) answer(false);
+  const p = S.pairDlg; // dismissing the code dialog (Back) before approving declines the pairing; after approving it only hides the waiting note
+  if (p && !p.waiting) { S.pairDlg = null; post({ action: 'approve', sid: p.sid, ok: false }); }
+});
 
 const syncEnv = {
   local: async () => ({ role: canEdit() ? 'admin' : 'viewer', name: S.net ? S.net.name : 'This phone', model: S.net ? S.net.model : '', ledger: S.data, raw: S.raw }),
   shareable: async () => { ensureLedger(); if (!S.data.sync.ledgerId) throw new Y.SyncError('storage'); return S.data; },
-  claim: () => { if (S.sync.serving) return false; S.sync.serving = true; if (S.settings) render(); return true; }, release: () => { S.sync.serving = false; if (S.settings) render(); },
-  canPull: () => !S.sync.busy, startPull: () => { runSync(); },
+  claim: () => { if (S.sync.serving || S.sync.busy) return false; S.sync.serving = true; if (S.settings) render(); return true; }, release: () => { S.sync.serving = false; if (S.settings) render(); },
   confirm: async (parsed, relation, ch) => ask(
     '<h2>Replace this phone\'s data?</h2>' + compareTable(S.data, parsed.ledger, 'Editing phone') +
     '<p>' + (REPLACE_WHY[relation] || REPLACE_WHY.adopt) + ' A recovery copy of the current data is kept.</p><div class="btns"><button data-act="askNo">Cancel</button><button class="danger" data-act="askYes">Replace</button></div>', Y.T.confirm, (cancel) => { ch.onEnd = cancel; }),
@@ -502,30 +532,76 @@ const syncEnv = {
     S.today = C.todayIn(zone(), new Date());
     render();
   },
-  confirmPair: (name, sas, ch) => {
-    return ask('<h2>Pair with ' + esc(name) + '?</h2><p>Both phones must show this code:</p><p class="sas">' + esc(sas.replace(/(.{4})(?=.)/g, '$1 ')) +
-      '</p><div class="btns"><button data-act="askNo">Cancel</button><button class="primary" data-act="askYes">Codes match</button></div>', Y.T.pair, (cancel) => { ch.onEnd = cancel; });
-  },
 };
 
-async function incoming(m) { // a peer connected to this phone
+// ---- pairing: the dialogue and its trust live in Kotlin; the page shows the code, relays the person's decision and shows the result ----
+function pairEvent(m) {
+  if (m.phase === 'confirm') {
+    if (asking) answer(false);
+    S.pairDlg = { sid: m.sid, name: String(m.name || 'the other phone'), peerRole: m.role || '', sas: String(m.sas || '') };
+    pairDialog();
+  } else if (m.phase === 'waiting') {
+    if (S.pairDlg && S.pairDlg.sid === m.sid) pairWaiting();
+  } else { // paired | pending | failed
+    endPairDlg(m.sid);
+    const mine = canEdit() ? 'admin' : 'viewer';
+    if (m.phase === 'paired') {
+      applyPairRole();
+      toast('Paired with ' + m.name + '.');
+      const mine2 = canEdit() ? 'admin' : 'viewer';
+      if (m.role && m.role === mine2) note(errText(mine2 === 'admin' ? 'bothAdmin' : 'bothViewer'), true);
+    } else if (m.phase === 'pending') note('Waiting for ' + (m.name || 'the other phone') + ' to confirm. Keep Settings open on both phones.');
+    else { S.pairRole = null; if (m.error !== 'DECLINED_LOCAL') note(errText(m.error), true); }
+  }
+}
+function pairDialog() {
+  const p = S.pairDlg, mine = canEdit() ? 'admin' : 'viewer';
+  const radio = (v, t, d) => '<label><input type="radio" name="prole" value="' + v + '"' + (v === mine && v !== p.peerRole ? ' checked' : '') + '> ' + t + ' <small>' + d + '</small></label>';
+  openDlg('<h2>Pair with ' + esc(p.name) + '?</h2><p>Both phones must show this code:</p><p class="sas">' + esc(p.sas.replace(/(.{4})(?=.)/g, '$1 ')) + '</p>' +
+    '<fieldset><legend>This phone is the</legend>' + radio('admin', 'Main phone', 'manages daycare records') + radio('viewer', 'Second phone', 'receives read-only updates') + '</fieldset>' +
+    '<p class="muted" id="prole-msg"></p><div class="btns"><button data-act="pairNo">Cancel</button><button class="primary" data-act="pairYes" disabled>Codes match</button></div>');
+  pairRoleCheck();
+}
+function pairRoleCheck() {
+  const p = S.pairDlg;
+  if (!p || p.waiting) return;
+  const sel = dlg.querySelector('input[name=prole]:checked');
+  p.role = sel ? sel.value : '';
+  const clash = !sel || (!!p.peerRole && sel.value === p.peerRole);
+  dlg.querySelector('[data-act=pairYes]').disabled = clash;
+  dlg.querySelector('#prole-msg').textContent = !sel ? 'Choose what this phone is.' : clash ? p.name + ' is also the ' + roleName(p.peerRole) + '. One phone must be the Main phone and the other the Second phone.'
+    : p.peerRole ? p.name + ' is the ' + roleName(p.peerRole) + '.' : '';
+}
+dlg.addEventListener('change', (e) => { if (S.pairDlg && e.target.name === 'prole') pairRoleCheck(); });
+function pairYes() {
+  const p = S.pairDlg;
+  if (!p || !p.role || p.waiting) return;
+  S.pairRole = p.role; // applied only when the pairing completes: a failed or declined pairing changes nothing
+  p.waiting = true;
+  post({ action: 'approve', sid: p.sid, ok: true, role: p.role });
+  pairWaiting();
+}
+function applyPairRole() { // the role the person chose in the pairing dialogue, with the code in front of them
+  const want = S.pairRole; S.pairRole = null;
+  if (want && want !== (canEdit() ? 'admin' : 'viewer')) { try { persist({ ...S.data, readOnly: want === 'viewer' }); render(); } catch (e) { toast(e.message); } }
+}
+function pairWaiting() {
+  const p = S.pairDlg;
+  if (!p) return;
+  p.waiting = true;
+  openDlg('<h2>Waiting for ' + esc(p.name) + '</h2><p>This phone is approved. Confirm the same code on ' + esc(p.name) + '. Keep both phones on this screen.</p><div class="btns"><button data-act="pairCancel">Cancel pairing</button></div>');
+}
+function pairNo() { S.pairRole = null; const p = S.pairDlg; if (p) post({ action: 'approve', sid: p.sid, ok: false }); S.pairDlg = null; closeDlg(); }
+function pairCancel() { S.pairRole = null; post({ action: 'cancelPair' }); S.pairDlg = null; closeDlg(); }
+function endPairDlg(sid) { if (S.pairDlg && (!sid || S.pairDlg.sid === sid)) { S.pairDlg = null; closeDlg(); } }
+
+async function incoming(m) { // the paired phone connected to this one: a status ping, or a transfer (its hello, or its intro followed by our pull)
   const ch = openChannel(m.sid);
   try {
-    if (!m.trusted) {
-      await Y.pairing(ch, { ...syncEnv, trust: (name) => post({ action: 'trust', sid: m.sid, name }) }, String(m.sas || ''), false); // the screen shows the paired phone once Kotlin has stored it
-    } else {
-      const r = await Y.serve(ch, syncEnv);
-      if (r.result !== 'ping' && r.result !== 'nudged') served(r);
-    }
-  } catch (e) {
-    if (m.trusted) { if (S.sync.waiting && e.hello) served(null, e); } // the editing phone was waiting for this transfer
-    else if (e.code !== 'declined') note(errText(e.code), true);
-  } finally { ch.close(); }
-}
-function served(r, err) { // the outcome of a transfer this phone supplied
-  const w = S.sync.waiting;
-  if (w) { S.sync.waiting = null; if (err) w.rej(err); else w.res(r); return; }
-  if (r && (r.result === 'served' || r.result === 'same')) done(r.result);
+    const r = await Y.serve(ch, syncEnv);
+    if (r.result !== 'ping') done(r.result, r.reason);
+  } catch (e) { if (e.transfer) { diagLog('transfer ended: ' + e.code); note(errText(e.code), true); } }
+  finally { ch.close(); }
 }
 function done(result, reason) {
   if (result === 'updated' || result === 'served' || result === 'same') {
@@ -534,45 +610,31 @@ function done(result, reason) {
   } else note(errText(result === 'rejected' ? reason : result), true);
 }
 
-async function runSync() { // Synchronize: the read-only phone pulls; the editing phone asks the other phone to pull
-  if (S.sync.busy) return;
+async function runSync() { // Synchronize, from either phone: one connection; the editing phone announces itself and serves, the read-only phone pulls
+  if (S.sync.busy || S.sync.serving) return;
   S.sync.busy = true; S.sync.msg = null; render();
   let ch;
   try {
     ({ ch } = await connect({ target: 'trusted' }));
-    if (canEdit()) {
-      const finished = new Promise((res, rej) => {
-        const timer = setTimeout(() => rej(new Y.SyncError('timeout')), 100000);
-        S.sync.waiting = { res: (v) => { clearTimeout(timer); res(v); }, rej: (e) => { clearTimeout(timer); rej(e); } };
-      });
-      finished.catch(() => {}); // an early failure below reports itself; the timer must not raise a second error
-      await Y.nudge(ch, syncEnv);
-      ch.close();
-      const r = await finished;
-      done(r.result, r.reason);
-    } else {
-      const r = await Y.pull(ch, syncEnv);
-      done(r.result, r.reason);
-    }
-  } catch (e) { note(errText(e.code), true); }
-  finally { S.sync.busy = false; S.sync.waiting = null; if (ch) ch.close(); render(); }
+    const r = await (canEdit() ? Y.announce(ch, syncEnv) : Y.pull(ch, syncEnv));
+    diagLog('sync finished: ' + r.result);
+    done(r.result, r.reason);
+  } catch (e) { diagLog('sync failed: ' + e.code); note(errText(e.code), true); }
+  finally { S.sync.busy = false; if (ch) ch.close(); render(); }
 }
 async function pairWith(key) {
   if (S.sync.busy) return;
   S.sync.busy = true; S.sync.msg = null; render();
-  let ch;
-  try {
-    const c = await connect({ target: 'pair', key });
-    ch = c.ch;
-    await Y.pairing(ch, { ...syncEnv, trust: (name) => post({ action: 'trust', sid: c.m.sid, name }) }, String(c.m.sas || ''), true);
-  } catch (e) { note(e.code === 'declined' ? 'Pairing cancelled.' : errText(e.code), true); }
-  finally { S.sync.busy = false; if (ch) ch.close(); render(); }
+  try { await connect({ target: 'pair', key }); } // the code dialog appears when Kotlin has the other phone's hello
+  catch (e) { note(errText(e.code), true); }
+  finally { S.sync.busy = false; render(); }
 }
 async function probeTrusted(ifNeeded = false) { // is the paired phone really there, and compatible? (pinned TLS handshake plus a ping)
-  const n = S.net, p = n && n.wifi && n.trusted && n.peers.find((x) => x.trusted);
-  if (!p) { S.probe = null; S.probeGen++; S.probing = false; return; } // the phone is gone: a ping still in flight is stale
-  const old = S.probe && S.probe.key === p.key ? S.probe : null;
-  if (S.probing || S.sync.busy || S.sync.serving || (ifNeeded && old && old.ok)) return; // never during a transfer; a net event re-probes only a phone not yet known to answer; the timer re-probes the rest
+  const n = S.net;
+  if (!(n && n.wifi && n.trusted)) { S.probe = null; S.probeGen++; S.probing = false; return; } // the phone is gone: a ping still in flight is stale
+  const old = S.probe;
+  const pairing = S.pairDlg || n.pairState === 'CONNECTING' || n.pairState === 'AWAITING_USER_CONFIRMATION';
+  if (S.probing || pairing || S.sync.busy || S.sync.serving || (ifNeeded && old && old.ok)) return; // never during a pairing or a transfer
   S.probing = true;
   const gen = S.probeGen;
   let ch;
@@ -581,43 +643,75 @@ async function probeTrusted(ifNeeded = false) { // is the paired phone really th
     if (gen !== S.probeGen || S.sync.busy || S.sync.serving) return; // Settings closed or a transfer began meanwhile: no ping
     const info = await Y.probe(ch);
     if (gen !== S.probeGen) return;
-    S.probe = { key: p.key, ok: true, fails: 0, info };
-    post({ action: 'peer', name: info.name, model: info.model }); // the paired phone's current name, kept for when it is offline
+    if (!old || !old.ok) diagLog('paired phone online, role ' + info.role);
+    S.probe = { ok: true, fails: 0, info };
+    post({ action: 'peer', name: info.name, model: info.model }); // the paired phone's current name, kept for when it is offline; an answered ping also proves it trusts this phone
   } catch (e) {
     if (gen !== S.probeGen) return;
     const fails = (old ? old.fails : 0) + 1; // one lost ping is not enough to call the phone offline
-    S.probe = { key: p.key, ok: !!(old && old.ok) && fails < 2, fails, info: old && old.info };
+    if (!old || old.err !== e.code) diagLog('probe failed: ' + e.code);
+    if (S.sync.msg && !S.sync.msg.err) S.sync.msg = null; // a success note must not hide a problem found since
+    S.probe = { ok: !!(old && old.ok) && fails < 2, fails, info: old && old.info, err: e.code, reject: ['rejected', 'notPaired', 'untrusted'].includes(e.code) };
   } finally { if (gen === S.probeGen) S.probing = false; if (ch) ch.close(); if (S.settings) render(); }
 }
 
 function syncState() { // what Settings shows; one place so every state is explicit
   const n = S.net, mine = canEdit() ? 'admin' : 'viewer';
   const me = { online: !!(n && n.wifi), model: n ? n.model : '', name: n ? n.name : 'This phone' };
-  let you = { online: false, known: false, model: 'Second phone', name: '' }, note = '', can = false, pair = null;
+  let you = { online: false, known: false, model: 'Second phone', name: '' }, note = '', can = false, pair = null, repair = false, cancel = false;
   if (n && !n.wifi) note = 'Wi-Fi not connected';
   if (n && n.trusted) {
     you = { online: false, known: true, model: n.trusted.model || '', name: n.trusted.name };
-    const p = n.wifi && n.peers.find((x) => x.trusted), pr = S.probe;
-    if (p && pr && pr.key === p.key && pr.ok) {
+    const pr = S.probe;
+    if (n.wifi && pr && pr.ok) {
       you.online = true;
       you.name = pr.info.name; you.model = pr.info.model || you.model; // what the phone itself just said
       if (pr.info.compat) note = errText(pr.info.compat);
-      else if (pr.info.role === mine) note = errText('roles');
+      else if (pr.info.role === mine) note = errText(mine === 'admin' ? 'bothAdmin' : 'bothViewer');
       else can = true;
+    } else if (n.wifi) { // a blocked network is certain at once; other failures need a repeat
+      if (n.remote === 'rejected' || (pr && pr.reject)) { note = errText(pr && pr.err === 'untrusted' ? 'untrusted' : 'rejected'); repair = true; }
+      else if (pr && pr.err && (pr.fails >= 2 || pr.err === 'denied')) { note = errText(pr.err); repair = pr.fails >= 4; }
     }
   } else if (n && n.wifi) {
     const near = n.peers.filter((x) => !x.trusted); // Kotlin lists other phones only while both people have opened pairing
-    if (!n.pairing) note = 'Not paired';
+    if (n.pairState === 'PAIRING_PENDING') { note = 'Waiting for ' + (n.pendingName || 'the other phone') + ' to confirm. Open Settings on that phone.'; cancel = true; }
+    else if (!n.pairing) note = 'Not paired';
     else if (!near.length) note = 'Open for 60 seconds. Press Pair device on the other phone too.';
     else { you = { online: true, known: true, model: near[0].model || '', name: near[0].name }; pair = near; }
   }
-  return { me, you, note, can: can && !S.sync.busy && !S.sync.serving, pair, canOpen: !!(n && n.wifi && !n.trusted && !n.pairing) };
+  return { me, you, note, can: can && !S.sync.busy && !S.sync.serving, pair, repair, cancel, canOpen: !!(n && n.wifi && !n.trusted && !n.pairing) };
 }
 const PHONE_ICON = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12a8 8 0 0 1 13.7-5.7L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 0 1-13.7 5.7L4 15.5M4 20v-4.5h4.5"/></svg>';
 function phoneArt(p, who) { // a CSS smartphone: filled teal screen and a green dot when online, outline only when offline
   const label = who + ': ' + (p.online ? 'online' : p.known ? 'offline' : 'not connected');
   return '<div class="phone' + (p.online ? ' on' : '') + '" role="img" aria-label="' + esc(label) + '"><span class="cam"></span><div class="screen">' +
     '<span class="live"></span><span class="off">' + (p.known ? 'Offline' : 'Not connected') + '</span></div></div>';
+}
+function diagText() { // plain text, no keys, no fingerprints, no addresses, no ledger data
+  const n = S.net || {}, d = n.diag || {}, pr = S.probe;
+  const state = { confirmed: 'Confirmed by the other phone', rejected: 'Refused by the other phone', unknown: 'Unknown (not yet confirmed)', none: 'Not applicable' };
+  return ['Wi-Fi: ' + (n.wifi ? 'Available' : 'Not available'),
+    'Local network permission: ' + (d.target >= 37 ? 'Required (app targets API ' + d.target + ')' : 'Not required (app targets API ' + d.target + ', Android ' + d.sdk + ')'),
+    'Registration: ' + (d.registration || 'unknown') + '; discovery: ' + (d.discovery || 'unknown'),
+    'Phones seen: ' + ((n.peers || []).map((p) => p.name).join(', ') || 'none'),
+    'Local trust: ' + (n.trusted ? 'Trusted (' + n.trusted.name + ')' : n.pendingName ? 'Approved here, waiting for ' + n.pendingName : 'Missing'),
+    'Remote trust: ' + (state[n.remote] || state.unknown),
+    'Pairing state: ' + (n.pairState || 'unknown'),
+    'Roles: this phone is the ' + roleName(canEdit() ? 'admin' : 'viewer') + (pr && pr.info ? '; the other phone is the ' + roleName(pr.info.role) : ''),
+    'Last error: ' + (d.lastError || (pr && pr.err) || 'none'), '', 'Recent events:', ...(d.lines || [])].join('\n');
+}
+function copyDiag() {
+  const text = diagText(), ok = () => toast('Diagnostics copied');
+  const fallback = () => { const t = document.createElement('textarea'); t.value = text; document.body.appendChild(t); t.select(); try { document.execCommand('copy'); ok(); } catch (e) { toast('Could not copy'); } t.remove(); };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(ok, fallback); else fallback();
+}
+function diagView() {
+  const n = S.net;
+  return '<details id="diag"' + (S.diagOpen ? ' open' : '') + '><summary>Connection diagnostics</summary><pre class="diag">' + esc(diagText()) + '</pre>' +
+    (n && n.addr ? '<p><small>This phone: ' + esc(n.addr) + '</small></p>' : '') +
+    '<div class="btns start"><button data-act="copyDiag">Copy diagnostics</button><button data-act="enterAddr">Enter address</button>' +
+    ((S.sync.msg ? S.sync.msg.text : syncState().note) === errText('denied') ? '<button data-act="appSettings">Open app settings</button>' : '') + '</div></details>';
 }
 function syncView() {
   if (!net) return '';
@@ -635,8 +729,15 @@ function syncView() {
     '<p class="status' + (m && m.err ? ' err' : '') + '" role="status">' + esc(m ? m.text : st.note) + '</p>' +
     (st.canOpen ? '<div class="btns start"><button data-act="pairOpen"' + (working ? ' disabled' : '') + '>Pair device</button></div>' : '') +
     (st.pair ? '<div class="btns start">' + st.pair.map((p) => '<button data-act="pairPeer" data-key="' + esc(p.key) + '"' + (sy.busy ? ' disabled' : '') + '>Pair ' + esc(p.name) + '</button>').join('') + '</div>' : '') +
+    (st.cancel ? '<div class="btns start"><button data-act="cancelPairing">Cancel pairing</button></div>' : '') +
     (n && n.last ? '<p><small>Last synchronized ' + esc(fmtStamp(new Date(n.last).toISOString())) + '</small></p>' : '') +
-    (n && n.trusted ? '<div class="btns start"><button class="danger" data-act="forgetPeer">Forget trusted device</button></div>' : '');
+    (st.repair ? '<div class="btns start"><button class="primary" data-act="repairConn">Repair connection</button></div>' : '') +
+    (n && n.trusted ? '<div class="btns start"><button class="danger" data-act="forgetPeer">Forget trusted device</button></div>' : '') +
+    diagView();
+}
+function backupView() { // file export and import work without the other phone, and without Wi-Fi
+  return '<h2>Backup</h2><div class="btns start"><button data-act="doExport">Export ledger</button><button data-act="restore">Import ledger</button></div>' +
+    '<p><small>Works without the other phone. Importing asks first and keeps a recovery copy.</small></p>';
 }
 function renameDev() {
   openDlg('<h2>Rename this phone</h2><form data-submit="rename" novalidate><label for="dev-name">Name shown to the other phone</label>' +
@@ -649,9 +750,25 @@ function submitRename(f) {
   post({ action: 'rename', name });
   closeDlg();
 }
+function enterAddr() { // fallback when automatic discovery fails: the other phone's address and port are shown in its diagnostics
+  openDlg('<h2>Enter the other phone\'s address</h2><form data-submit="addr" novalidate><p><small>Shown under Connection diagnostics on the other phone. Only addresses on your own network are accepted, and the phone is still verified by its certificate.</small></p>' +
+    '<label for="a-host">Address</label><input id="a-host" name="host" inputmode="decimal" autocomplete="off" placeholder="192.168.1.20">' +
+    '<label for="a-port">Port</label><input id="a-port" name="port" inputmode="numeric" autocomplete="off" placeholder="40213">' +
+    '<div class="btns"><button type="button" data-act="closeDlg">Cancel</button><button class="primary" type="submit">Use address</button></div></form>');
+}
+function submitAddr(f) { post({ action: 'addr', host: f.host.value.trim(), port: Number(f.port.value) || 0 }); closeDlg(); toast('Address saved'); }
 async function forgetPeer() {
   if (await ask('<h2>Forget ' + esc(S.net && S.net.trusted ? S.net.trusted.name : 'this device') + '?</h2><p>Synchronization stops until the phones are paired again. No records change.</p>' +
     '<div class="btns"><button data-act="askNo">Cancel</button><button class="danger" data-act="askYes">Forget</button></div>', 60000)) { S.probe = null; S.probeGen++; S.probing = false; post({ action: 'forget' }); }
+}
+async function repairConn() { // forget the pairing on this phone only, then open pairing: the ledger is never touched
+  const nm = S.net && S.net.trusted ? S.net.trusted.name : 'the other phone';
+  if (await ask('<h2>Repair connection?</h2><p>This phone forgets its pairing with ' + esc(nm) + ' and opens pairing for 60 seconds. Then press Pair device on ' + esc(nm) + ' and compare the code again. No records change.</p>' +
+    '<div class="btns"><button data-act="askNo">Cancel</button><button class="primary" data-act="askYes">Repair</button></div>', 60000)) {
+    S.probe = null; S.probeGen++; S.probing = false;
+    post({ action: 'forget' }); post({ action: 'pairwin' });
+    note('Press Pair device on ' + nm + ' now.');
+  }
 }
 // ---------- render and events ----------
 function render() {
@@ -688,14 +805,15 @@ const acts = {
   delPay: (el) => delDialog(el.dataset.id), confirmDel: (el) => confirmDel(el.dataset.id),
   settings: () => setSettings(true), closeSettings: () => setSettings(false),
   editSetup: setupEditDialog,
-  doExport, restore: pickFile, // file buttons exist only on the unreadable-data screen
+  doExport, restore: pickFile, // the Backup section of Settings, and the unreadable-data screen
   exportFirst: exportCurrent,
   confirmImport, toggleWriter,
   enableWriter: () => setRole(false),
-  syncNow: () => runSync(), pairOpen: () => post({ action: 'pairwin' }), pairPeer: (el) => pairWith(el.dataset.key), renameDev, forgetPeer,
+  syncNow: () => runSync(), pairOpen: () => post({ action: 'pairwin' }), pairPeer: (el) => pairWith(el.dataset.key), renameDev, forgetPeer, repairConn,
+  pairYes, pairNo, pairCancel, cancelPairing: () => post({ action: 'cancelPair' }), copyDiag, enterAddr, appSettings: () => post({ action: 'appSettings' }),
   askYes: () => answer(true), askNo: () => answer(false),
 };
-const submits = { setup: submitSetup, day: submitDay, pay: submitPay, setupEdit: submitSetupEdit, rename: submitRename };
+const submits = { setup: submitSetup, day: submitDay, pay: submitPay, setupEdit: submitSetupEdit, rename: submitRename, addr: submitAddr };
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
   if (!el || el.disabled) return;
@@ -772,8 +890,9 @@ document.addEventListener('click', (e) => { if (e.timeStamp - swipedAt < 150) { 
 document.addEventListener('submit', (e) => {
   e.preventDefault();
   const fn = submits[e.target.dataset.submit];
-  if (fn && (canEdit() || ['setup', 'rename'].includes(e.target.dataset.submit))) fn(e.target);
+  if (fn && (canEdit() || ['setup', 'rename', 'addr'].includes(e.target.dataset.submit))) fn(e.target);
 });
+document.addEventListener('toggle', (e) => { if (e.target.id === 'diag') S.diagOpen = e.target.open; }, true); // <details> does not bubble: remember it across re-renders
 document.addEventListener('input', (e) => {
   const f = e.target.form;
   if (!f) return;
@@ -807,7 +926,7 @@ setInterval(refreshToday, 30000); // catches local midnight
 // ---------- boot ----------
 loadStore();
 ensureLedger();
-if (net) post({ action: 'net', ui: false });
+if (net) { post({ action: 'net', ui: false }); announceRole(); }
 S.today = C.todayIn(zone(), new Date());
 S.month = S.today.slice(0, 7);
 render();

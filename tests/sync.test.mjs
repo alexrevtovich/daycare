@@ -13,7 +13,7 @@ const ledger = (rev, ids = ['a'], ledgerId = LEDGER, readOnly = false) => ({
 });
 
 function phone(role, led, name) {
-  const p = { role, name, ledger: led, raw: 1, applied: 0, trusted: [], pulls: 0, confirms: 0, answer: true, failApply: null, busy: false };
+  const p = { role, name, ledger: led, raw: 1, applied: 0, confirms: 0, answer: true, failApply: null, busy: false };
   p.env = {
     local: async () => ({ role: p.role, name: p.name, ledger: p.ledger, raw: p.raw }),
     shareable: async () => p.ledger,
@@ -23,9 +23,7 @@ function phone(role, led, name) {
       if (p.raw !== me.raw) throw new Y.SyncError('stale');
       p.ledger = { ...parsed.ledger, readOnly: true }; p.raw++; p.applied++;
     },
-    claim: () => (p.serving ? false : (p.serving = true)), release: () => { p.serving = false; },
-    canPull: () => !p.busy, startPull: () => { p.pulls++; },
-    confirmPair: async () => p.answer, trust: (n) => p.trusted.push(n),
+    claim: () => (p.serving || p.busy ? false : (p.serving = true)), release: () => { p.serving = false; },
   };
   return p;
 }
@@ -38,10 +36,17 @@ function link() {
   b = Y.makeChannel((o) => a.push(structuredClone(o)), () => a.end());
   return [a, b];
 }
-async function sync(v, a) { // the viewer pulls from the admin; returns both outcomes
+async function sync(v, a) { // the viewer opens the connection and pulls from the admin; returns both outcomes
   const [c, s] = link();
   const srv = Y.serve(s, a.env).catch((e) => ({ error: e.code }));
   const cli = await Y.pull(c, v.env).catch((e) => ({ error: e.code }));
+  c.close();
+  return { cli, srv: await srv };
+}
+async function syncFromAdmin(a, v) { // the editing phone opens the connection: ONE link carries the intro and then the viewer's pull
+  const [c, s] = link();
+  const srv = Y.serve(s, v.env).catch((e) => ({ error: e.code }));
+  const cli = await Y.announce(c, a.env).catch((e) => ({ error: e.code }));
   c.close();
   return { cli, srv: await srv };
 }
@@ -107,7 +112,9 @@ test('histories that do not line up replace the read-only phone only after it co
 });
 test('roles are enforced at both ends', async () => {
   const bothViewers = await sync(viewer(), phone('viewer', ledger(3, ['a'], LEDGER, true), 'B'));
-  eq(bothViewers.cli.error, 'roles'); eq(bothViewers.srv.error, 'roles');
+  eq(bothViewers.cli.error, 'bothViewer'); eq(bothViewers.srv.error, 'bothViewer');
+  const bothAdmins = await syncFromAdmin(admin(), admin());
+  eq(bothAdmins.cli.error, 'bothAdmin'); eq(bothAdmins.srv.error, 'bothAdmin');
   eq((await sync(phone('admin', ledger(1), 'x'), admin())).cli.error, 'roles', 'the editing phone cannot pull');
   const a = admin(), before = a.raw;
   const [c, s] = link();
@@ -131,7 +138,7 @@ test('malformed hello and offer fields are rejected', async () => {
   for (const patch of [{ ledgerId: 'nope' }, { revision: -1 }, { revision: 1.5 }, { hash: 'abc' }, { name: '' }, { name: 'x'.repeat(41) }, { role: 'admin' }, { ledgerId: LEDGER, revision: 0 }]) {
     const a = admin(), [c, s] = link(), srv = Y.serve(s, a.env).catch((e) => e.code);
     c.send({ t: 'hello', proto: 1, schema: 2, role: 'viewer', name: 'v', ledgerId: null, revision: 0, hash: null, ...patch });
-    ok(['invalid', 'roles'].includes(await srv), JSON.stringify(patch));
+    ok(['invalid', 'roles', 'bothAdmin'].includes(await srv), JSON.stringify(patch));
   }
   const a = admin(), [c, s] = link(), srv = Y.serve(s, a.env).catch((e) => e.code);
   c.send({ t: 'bogus' }); eq(await srv, 'invalid');
@@ -206,17 +213,38 @@ test('the transmitted snapshot stays consistent when the editing phone edits mid
   await sync(v, a);
   eq(v.ledger.sync.revision, 4); eq(v.ledger.payments.length, 3);
 });
-test('nudge: the editing phone asks, the read-only phone pulls; wrong roles and busy are refused', async () => {
+test('the editing phone can start the sync: one connection, the read-only phone still pulls, the editing phone is never written', async () => {
   const a = admin(), v = viewer();
-  let [c, s] = link(), srv = Y.serve(s, v.env);
-  eq((await Y.nudge(c, a.env)).result, 'nudged'); await srv; eq(v.pulls, 1);
-  v.busy = true;
-  [c, s] = link(); srv = Y.serve(s, v.env).catch((e) => e.code);
-  eq(await Y.nudge(c, a.env).catch((e) => e.code), 'busy'); eq(await srv, 'busy');
-  [c, s] = link(); srv = Y.serve(s, admin().env).catch((e) => e.code);
-  eq(await Y.nudge(c, a.env).catch((e) => e.code), 'roles'); eq(await srv, 'roles');
-  [c, s] = link();
-  eq(await Y.nudge(c, v.env).catch((e) => e.code), 'roles', 'a read-only phone cannot nudge');
+  const r = await syncFromAdmin(a, v);
+  eq(r.cli.result, 'served'); eq(r.srv.result, 'updated');
+  await same(v, a); eq(v.ledger.readOnly, true); eq(a.applied, 0); eq(a.ledger.readOnly, false);
+  const again = await syncFromAdmin(a, v);
+  eq(again.cli.result, 'same'); eq(again.srv.result, 'same'); eq(v.ledger.payments.length, 2);
+  eq((await sync(v, a)).cli.result, 'same', 'either phone can start the next one');
+});
+test('starting from the editing phone keeps every confirmation, busy and role protection', async () => {
+  const a = admin(), v = viewer(0, ['x']);
+  v.answer = false;
+  const no = await syncFromAdmin(a, v);
+  eq(no.srv.error, 'declined'); eq(no.cli.result, 'rejected'); eq(v.applied, 0); eq(v.confirms, 1);
+  v.answer = true; v.busy = true;
+  eq((await syncFromAdmin(a, v)).cli.error, 'busy'); eq(v.applied, 0);
+  v.busy = false;
+  eq((await syncFromAdmin(a, v)).cli.result, 'served'); await same(v, a);
+  eq((await syncFromAdmin(viewer(), v)).cli.error, 'roles', 'a read-only phone cannot announce');
+  const [c, s] = link(), srv = Y.serve(s, v.env).catch((e) => e.code);
+  c.send({ t: 'intro', proto: 1, schema: 2, role: 'viewer', name: 'x' });
+  eq(await srv, 'invalid', 'only the editing phone introduces itself');
+});
+test('lost acknowledgement when the editing phone started: the viewer saved, the next sync reports up to date', async () => {
+  const a = admin(), v = viewer();
+  const [c, s] = link();
+  const srv = Y.serve(s, v.env).catch((e) => ({ error: e.code }));
+  const sendS = s.send; s.send = (o) => { sendS(o); if (o.t === 'ack') s.close(); }; // the viewer saves, sends its ack, and the link dies before the editing phone reads it
+  const cli = await Y.announce(c, a.env).catch((e) => ({ error: e.code }));
+  await srv;
+  ok(cli.error || cli.result, 'the editing phone saw an outcome'); eq(v.applied, 1);
+  eq((await syncFromAdmin(a, v)).cli.result, 'same'); eq(v.ledger.payments.length, 2);
 });
 test('probe reports name, role and compatibility', async () => {
   const [c, s] = link(), srv = Y.serve(s, admin().env);
@@ -247,40 +275,6 @@ test('hash ignores order, role and metadata but sees real changes', async () => 
   eq((await Y.metaOf(x)).hash.length, 64);
   ok((await Y.metaOf(x)).hash !== (await Y.metaOf(ledger(3, ['a']))).hash);
   eq((await Y.metaOf(C.emptyLedger())).hash, null);
-});
-
-// ---- pairing ----
-async function pairTest(a, b) {
-  const [c, s] = link();
-  const ra = Y.pairing(c, a.env, 'SAS', true).catch((e) => ({ error: e.code }));
-  const rb = Y.pairing(s, b.env, 'SAS', false).catch((e) => ({ error: e.code }));
-  const out = [await ra, await rb];
-  c.close();
-  return out;
-}
-test('pairing needs both people to approve; each side trusts only then', async () => {
-  const a = admin(), v = viewer();
-  const [x, y] = await pairTest(a, v);
-  eq(x.name, 'Elissa S23'); eq(y.name, 'Alex S26');
-  deepEq(a.trusted, ['Elissa S23']); deepEq(v.trusted, ['Alex S26']);
-  const a2 = admin(), v2 = viewer(); v2.answer = false;
-  const [x2, y2] = await pairTest(a2, v2);
-  eq(x2.error, 'declined'); eq(y2.error, 'declined'); deepEq(a2.trusted, []); deepEq(v2.trusted, []);
-});
-test('pairing rejects bad frames, other protocol versions and silence', async () => {
-  const a = admin();
-  for (const frame of [{ t: 'pair', proto: 1, name: '' }, { t: 'pair', proto: 1, name: 5 }, { t: 'pair', proto: 2, name: 'x' }, { t: 'hello' }, { t: 'pairok' }]) {
-    const [c, s] = link(), p = Y.pairing(s, a.env, 'S', false).catch((e) => e.code);
-    c.send(frame); ok(await p, JSON.stringify(frame));
-  }
-  deepEq(a.trusted, []);
-  await withT({ first: 40, pair: 40 }, async () => {
-    const [c, s] = link();
-    eq(await Y.pairing(s, a.env, 'S', false).catch((e) => e.code), 'timeout');
-    const [c2, s2] = link(); c2.send({ t: 'pair', proto: 1, name: 'peer' });
-    eq(await Y.pairing(s2, a.env, 'S', false).catch((e) => e.code), 'timeout', 'peer never answers after our approval');
-    deepEq(a.trusted, []);
-  });
 });
 
 test('a link that drops while the person decides cannot replace data afterwards', async () => {

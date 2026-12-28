@@ -5,8 +5,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -54,7 +56,9 @@ class MainActivity : Activity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
                 !request.url.toString().startsWith("$ORIGIN/") // block external navigation
         }
-        sync = WifiSync(applicationContext) { o -> runOnUiThread { reply?.postMessage(o.toString()) } }
+        sync = WifiSync(applicationContext, { on -> runOnUiThread { if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } }) { o ->
+            runOnUiThread { reply?.postMessage(o.toString()) }
+        }
         val transfer = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
         if (transfer) {
             WebViewCompat.addWebMessageListener(web, "AndroidHost", setOf(ORIGIN)) { _, message, sourceOrigin, isMainFrame, proxy ->
@@ -86,10 +90,12 @@ class MainActivity : Activity() {
         web.evaluateJavascript("window.dispatchEvent(new Event('app-resume'))", null) // re-check today's date
     }
 
-    override fun onPause() {
-        sync.stop() // discovery, listening and transfers run only in the foreground
+    // A pause is often brief (notification shade, a system dialog), so sessions survive it. Discovery, listening and transfers
+    // run only while the app is visible: they stop here, when it no longer is.
+    override fun onStop() {
+        sync.stop()
         web.onPause()
-        super.onPause()
+        super.onStop()
     }
 
     @Deprecated("Predictive back is disabled in the manifest, so this stays in use")
@@ -113,6 +119,7 @@ class MainActivity : Activity() {
             }
             "import" -> startActivityForResult(
                 Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), IMPORT)
+            "appSettings" -> startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
             else -> sync.handle(m)
         }
     }

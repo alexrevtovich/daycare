@@ -1,11 +1,12 @@
 // Local Wi-Fi synchronization protocol. Pure logic over an abstract channel, so Node tests can run two phones in memory.
-// WifiSync.kt owns discovery, TLS and trust: every frame arriving here comes from a peer it has already authenticated
-// (pairing frames from a not-yet-trusted peer excepted). Data only ever moves from the editing phone to the read-only
-// phone, and always because the read-only phone asked for it (the editing phone may "nudge" it to ask).
+// WifiSync.kt owns discovery, TLS, trust and the pairing dialogue: every frame arriving here comes from a peer it has already
+// authenticated. Either phone may open the connection. Data only ever moves from the editing phone to the read-only phone, and
+// always because the read-only phone asked for it: when the editing phone opens the connection it sends 'intro', and the
+// read-only phone then pulls over that same connection.
 import * as C from './calculator.js';
 
 export const PROTO = 1, SCHEMA = C.SNAPSHOT_VERSION;
-export const T = { first: 10000, step: 15000, snapshot: 30000, ack: 60000, pair: 120000, confirm: 45000 }; // receive timeouts in ms; a confirmation must end before the editing phone stops waiting for the ack
+export const T = { first: 10000, step: 15000, snapshot: 30000, ack: 60000, confirm: 45000 }; // receive timeouts in ms; a confirmation must end before the editing phone stops waiting for the ack
 const HEX64 = /^[0-9a-f]{64}$/;
 const isObj = (o) => o !== null && typeof o === 'object' && !Array.isArray(o);
 
@@ -72,21 +73,21 @@ async function expect(ch, t, ms = T.step) {
 }
 const tell = (ch, e) => { if (!e.peer && e.code !== 'closed' && e.code !== 'timeout') { try { ch.send({ t: 'error', code: e.code }); } catch (x) { /* peer is gone */ } } };
 
-function checkPeer(f, role) {
+function checkPeer(f) { // protocol, schema, role and name of a hello, intro or offer
   if (!Number.isInteger(f.proto) || !Number.isInteger(f.schema) || f.proto < 1 || f.schema < 1) throw new SyncError('invalid');
   const c = compat(f);
   if (c) throw new SyncError(c);
-  if (f.role !== role) throw new SyncError('roles');
+  if (f.role !== 'admin' && f.role !== 'viewer') throw new SyncError('invalid');
   if (typeof f.name !== 'string' || !f.name.trim() || f.name.length > 40) throw new SyncError('invalid');
 }
+const clash = (role) => new SyncError(role === 'admin' ? 'bothAdmin' : 'bothViewer'); // two editing phones or two read-only phones: said as such, never as a network failure
 function checkMeta(f) {
   if (C.checkSync({ ledgerId: f.ledgerId, revision: f.revision }) || !(f.hash === null || (typeof f.hash === 'string' && HEX64.test(f.hash)))) throw new SyncError('invalid');
   return { ledgerId: f.ledgerId, revision: f.revision, hash: f.hash };
 }
 
 // env (supplied by the app): local() -> {role:'admin'|'viewer', name, ledger, raw}; shareable() -> the admin's ledger with a
-// ledger ID; claim() -> bool and release() (one transfer at a time); confirm(parsed) -> bool; apply(parsed, local) (throws SyncError, leaves data untouched); canPull(); startPull();
-// confirmPair(name, sas) -> bool; trust(name).
+// ledger ID; claim() -> bool and release() (one transfer at a time); confirm(parsed, relation, ch) -> bool; apply(parsed, local) (throws SyncError, leaves data untouched).
 
 // ---- serving side: runs for every frame stream that arrives from an authenticated, trusted peer ----
 export async function serve(ch, env) {
@@ -94,9 +95,8 @@ export async function serve(ch, env) {
     const f = await ch.recv(T.first);
     if (!isObj(f)) throw new SyncError('invalid');
     if (f.t === 'ping') return await onPing(ch, env);
-    if (f.t === 'nudge') return await onNudge(ch, env, f);
-    if (f.t === 'hello') {
-      try { return await onHello(ch, env, f); } catch (e) { e.hello = true; throw e; } // lets the page tell a failed transfer from an unrelated session
+    if (f.t === 'intro' || f.t === 'hello') {
+      try { return await (f.t === 'intro' ? onIntro : onHello)(ch, env, f); } catch (e) { e.transfer = true; throw e; } // lets the page tell a failed transfer from an unrelated session
     }
     throw new SyncError('invalid');
   } catch (e) { tell(ch, e); throw e; }
@@ -106,20 +106,21 @@ async function onPing(ch, env) {
   ch.send({ t: 'pong', proto: PROTO, schema: SCHEMA, role: me.role, name: me.name, model: me.model || '' });
   return { result: 'ping' };
 }
-async function onNudge(ch, env, f) {
-  checkPeer(f, 'admin');
-  if ((await env.local()).role !== 'viewer') throw new SyncError('roles');
-  if (!env.canPull()) throw new SyncError('busy');
-  ch.send({ t: 'nudged' });
-  env.startPull(); // the read-only phone now asks for the data itself
-  return { result: 'nudged' };
-}
-async function onHello(ch, env, f) {
-  checkPeer(f, 'viewer');
-  const theirs = checkMeta(f), me = await env.local();
-  if (me.role !== 'admin') throw new SyncError('roles'); // only the editing phone ever supplies data
-  if (!me.ledger.settings) throw new SyncError('unready');
+async function onIntro(ch, env, f) { // the editing phone opened the connection: this read-only phone asks it for the data, over the same connection
+  checkPeer(f);
+  if (f.role !== 'admin') throw new SyncError('invalid'); // only the editing phone introduces itself
+  const me = await env.local();
+  if (me.role !== 'viewer') throw clash(me.role);
   if (!env.claim()) throw new SyncError('busy'); // one transfer at a time
+  try { return await pull(ch, env); } finally { env.release(); }
+}
+async function onHello(ch, env, f, owned = false) { // owned: the caller already holds this phone's one transfer slot
+  checkPeer(f);
+  const theirs = checkMeta(f), me = await env.local();
+  if (me.role !== 'admin') throw clash(me.role); // only the editing phone ever supplies data
+  if (f.role !== 'viewer') throw clash(f.role)
+  if (!me.ledger.settings) throw new SyncError('unready');
+  if (!owned && !env.claim()) throw new SyncError('busy'); // one transfer at a time
   try {
     const led = await env.shareable(), mine = await metaOf(led); // one immutable ledger for the whole conversation
     const relation = relate(mine, theirs);
@@ -130,7 +131,7 @@ async function onHello(ch, env, f) {
     const ack = await expect(ch, 'ack', T.ack);
     const ok = ack.ok === true && ack.revision === mine.revision && ack.hash === mine.hash;
     return { result: ok ? 'served' : 'rejected', reason: typeof ack.reason === 'string' ? ack.reason.slice(0, 20) : undefined };
-  } finally { env.release(); }
+  } finally { if (!owned) env.release(); }
 }
 
 // ---- initiating side ----
@@ -140,12 +141,13 @@ export async function probe(ch) { // is the trusted peer there, and compatible?
   if (!Number.isInteger(p.proto) || !Number.isInteger(p.schema) || !['admin', 'viewer'].includes(p.role) || typeof p.name !== 'string' || p.name.length > 40) throw new SyncError('invalid');
   return { name: p.name, model: typeof p.model === 'string' ? p.model.slice(0, 40) : '', role: p.role, compat: compat(p) }; // model: optional, for display only
 }
-export async function nudge(ch, env) { // editing phone asks the read-only phone to pull
+export async function announce(ch, env) { // the editing phone opened the connection: introduce itself, then serve the read-only phone's pull
   const me = await env.local();
   if (me.role !== 'admin') throw new SyncError('roles');
-  ch.send({ t: 'nudge', proto: PROTO, schema: SCHEMA, role: 'admin', name: me.name });
-  await expect(ch, 'nudged');
-  return { result: 'nudged' };
+  try {
+    ch.send({ t: 'intro', proto: PROTO, schema: SCHEMA, role: 'admin', name: me.name });
+    return await onHello(ch, env, await expect(ch, 'hello', T.step), true);
+  } catch (e) { tell(ch, e); throw e; }
 }
 export async function pull(ch, env) { // read-only phone fetches the editing phone's snapshot
   const me = await env.local();
@@ -155,7 +157,8 @@ export async function pull(ch, env) { // read-only phone fetches the editing pho
   try {
     ch.send({ t: 'hello', proto: PROTO, schema: SCHEMA, role: 'viewer', name: me.name, ...mine });
     const o = await expect(ch, 'offer');
-    checkPeer(o, 'admin');
+    checkPeer(o);
+    if (o.role !== 'admin') throw clash(me.role);
     const theirs = checkMeta(o), relation = relate(theirs, mine);
     if (o.relation !== relation) throw new SyncError('invalid');
     if (relation === 'same') return { result: 'same' };
@@ -178,27 +181,6 @@ export async function pull(ch, env) { // read-only phone fetches the editing pho
     return { result: 'updated' };
   } catch (e) {
     try { if (asked) ch.send({ t: 'ack', ok: false, reason: String(e.code || 'invalid').slice(0, 20) }); } catch (x) { /* peer is gone */ }
-    throw e;
-  }
-}
-
-// ---- first-time pairing: both people compare the same code on both screens, then both approve ----
-export async function pairing(ch, env, sas, initiator) {
-  const hi = { t: 'pair', proto: PROTO, name: (await env.local()).name };
-  try {
-    if (initiator) ch.send(hi);
-    const p = await expect(ch, 'pair', T.first);
-    if (!Number.isInteger(p.proto) || p.proto !== PROTO) throw new SyncError(p.proto > PROTO ? 'peerNewer' : 'peerOlder');
-    if (typeof p.name !== 'string' || !p.name.trim() || p.name.length > 40) throw new SyncError('invalid');
-    if (!initiator) ch.send(hi);
-    if (!(await env.confirmPair(p.name, sas, ch))) throw new SyncError('declined');
-    ch.send({ t: 'pairok' });
-    const r = await ch.recv(T.pair); // the other person's decision
-    if (!isObj(r) || r.t !== 'pairok') throw new SyncError('declined');
-    env.trust(p.name);
-    return { name: p.name };
-  } catch (e) {
-    try { if (e.code === 'declined') ch.send({ t: 'pairno' }); } catch (x) { /* peer is gone */ }
     throw e;
   }
 }
